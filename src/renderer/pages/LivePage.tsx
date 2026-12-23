@@ -1,6 +1,6 @@
 // src/renderer/pages/LivePage.tsx
 // ★ 2026-12-18（修复 p3.php 短时动态 mp4 流：mpegts mp4 模式 + suspend/ended 自动续播）
-// ★ 2026-12-19（m3u8 流畅优化：吞吐探测 + 起播加速 + liveSyncMode:'buffered' + underrun 滑动窗口降档 + 预设收敛）
+// ★ 2026-12-19（m3u8 流畅优化 v2：targetOver 秒级同步 + liveSyncMode:'edge' + edgeChaser + 健康源保护 + underrun 强证据降档）
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -24,7 +24,7 @@ import {
 // ============================================================================
 // ===== TS 诊断日志 =====
 // ============================================================================
-const TS_DIAG_MAX = 800;
+const TS_DIAG_MAX = 1200;
 const tsDiagBuffer: string[] = [];
 
 function tsDiagSafeJson(v: unknown): string {
@@ -110,7 +110,7 @@ interface M3U8ProbeResult {
   jitterScore: number;      // 分片时长抖动（0-1）
   avgSegDuration: number;   // 平均分片时长
   bandwidthHint: number;    // master playlist 的 BANDWIDTH 最大值（bps）
-  throughputBps: number;    // ★ 2026-12-19：采样前 3 片的总吞吐估计（bps）
+  throughputBps: number;    // 采样前 3 片的总吞吐估计（bps）
 }
 
 function fetchWithTimeout(url: string, ms: number): Promise<Response> {
@@ -213,7 +213,7 @@ async function probeM3U8(url: string, timeoutMs = 8000): Promise<M3U8ProbeResult
   const firstSegRel = p.segUrls[0];
   if (!firstSegRel) { base.reason = 'no seg in manifest'; base.ok = true; return base; }
 
-  // ★ 2026-12-19：采样前 3 个分片，算可信吞吐（webhtv：可信吞吐保守起步）
+  // 采样前 3 个分片，算可信吞吐
   const segUrlsToSample = p.segUrls.slice(0, 3);
   let totalBytes = 0, totalMs = 0;
   for (const rel of segUrlsToSample) {
@@ -297,7 +297,7 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     maxBufferLength: 30,
     maxMaxBufferLength: 45,
     liveSyncDurationCount: 2,
-    liveMaxLatencyDurationCount: 5,
+    liveMaxLatencyDurationCount: 4,
     startPosition: -1,
     firstFragTimeoutMs: 12000,
     fragParsingErrorLimit: 6,
@@ -315,8 +315,8 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     skipBufferHolePadding: 0.15,
     maxBufferLength: 30,
     maxMaxBufferLength: 60,
-    liveSyncDurationCount: 3,
-    liveMaxLatencyDurationCount: 6,
+    liveSyncDurationCount: 2,
+    liveMaxLatencyDurationCount: 4,
     startPosition: -1,
     firstFragTimeoutMs: 18000,
     fragParsingErrorLimit: 8,
@@ -334,8 +334,8 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     skipBufferHolePadding: 0.15,
     maxBufferLength: 30,
     maxMaxBufferLength: 60,
-    liveSyncDurationCount: 3,
-    liveMaxLatencyDurationCount: 6,
+    liveSyncDurationCount: 2,
+    liveMaxLatencyDurationCount: 4,
     startPosition: -1,
     firstFragTimeoutMs: 25000,
     fragParsingErrorLimit: 8,
@@ -353,8 +353,8 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     skipBufferHolePadding: 0.2,
     maxBufferLength: 45,
     maxMaxBufferLength: 70,
-    liveSyncDurationCount: 3,
-    liveMaxLatencyDurationCount: 8,
+    liveSyncDurationCount: 2,
+    liveMaxLatencyDurationCount: 4,
     startPosition: -1,
     firstFragTimeoutMs: 20000,
     fragParsingErrorLimit: 6,
@@ -372,8 +372,8 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     skipBufferHolePadding: 0.18,
     maxBufferLength: 30,
     maxMaxBufferLength: 60,
-    liveSyncDurationCount: 3,
-    liveMaxLatencyDurationCount: 6,
+    liveSyncDurationCount: 2,
+    liveMaxLatencyDurationCount: 4,
     startPosition: 1,
     firstFragTimeoutMs: 16000,
     fragParsingErrorLimit: 3,
@@ -410,17 +410,16 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     skipBufferHolePadding: 0.25,
     maxBufferLength: 45,
     maxMaxBufferLength: 75,
-    liveSyncDurationCount: 4,
-    liveMaxLatencyDurationCount: 8,
+    liveSyncDurationCount: 2,
+    liveMaxLatencyDurationCount: 4,
     startPosition: -1,
     firstFragTimeoutMs: 22000,
     fragParsingErrorLimit: 8,
     enableLowLatency: false,
   },
-  // ★ 2026-12-19：收敛 buffer，避免无限堆 buffer 造成内存压力和卡顿循环
   'high-buffer': {
     name: 'high-buffer',
-    description: '高容忍兜底（有限队列，不再无限堆 buffer）',
+    description: '高容忍兜底（有限队列）',
     fragLoadingTimeOut: 22000,
     fragLoadingMaxRetry: 8,
     fragLoadingRetryDelay: 1500,
@@ -430,14 +429,13 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     skipBufferHolePadding: 0.3,
     maxBufferLength: 50,
     maxMaxBufferLength: 80,
-    liveSyncDurationCount: 5,
-    liveMaxLatencyDurationCount: 10,
+    liveSyncDurationCount: 2,
+    liveMaxLatencyDurationCount: 4,
     startPosition: -1,
     firstFragTimeoutMs: 28000,
     fragParsingErrorLimit: 10,
     enableLowLatency: false,
   },
-  // ★ 2026-12-19：收敛重试，避免无限重试造成循环卡顿
   'retry-heavy': {
     name: 'retry-heavy',
     description: '重试优先但有限（配合 underrun 降档）',
@@ -450,8 +448,8 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     skipBufferHolePadding: 0.25,
     maxBufferLength: 45,
     maxMaxBufferLength: 75,
-    liveSyncDurationCount: 4,
-    liveMaxLatencyDurationCount: 8,
+    liveSyncDurationCount: 2,
+    liveMaxLatencyDurationCount: 4,
     startPosition: -1,
     firstFragTimeoutMs: 30000,
     fragParsingErrorLimit: 10,
@@ -469,8 +467,8 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     skipBufferHolePadding: 0.2,
     maxBufferLength: 30,
     maxMaxBufferLength: 60,
-    liveSyncDurationCount: 3,
-    liveMaxLatencyDurationCount: 6,
+    liveSyncDurationCount: 2,
+    liveMaxLatencyDurationCount: 4,
     startPosition: -1,
     firstFragTimeoutMs: 20000,
     fragParsingErrorLimit: 8,
@@ -480,11 +478,14 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
 
 function probeBasedPreset(probe: M3U8ProbeResult): HlsPresetName {
   const targetDur = probe.targetDuration || 0;
+  const avgDur = probe.avgSegDuration || 0;
+  // ★ targetOver：targetDuration 明显大于实际分片时长 → 不判 slow，避免误用 slow-first
+  const targetOver = targetDur > 0 && avgDur > 0 && targetDur > avgDur * 1.15;
   if (probe.ok && !probe.fragHasMedia) return 'no-media';
   const gapProne = probe.hasDiscontinuity || probe.hasByteRange;
   const jitter = probe.jitterScore > 0.5;
-  const slow = probe.firstFragMs > 6000 || targetDur >= 6;
-  const fast = probe.firstFragMs <= 1500 && targetDur <= 4;
+  const slow = !targetOver && (probe.firstFragMs > 6000 || targetDur >= 6);
+  const fast = !targetOver && probe.firstFragMs <= 1500 && targetDur <= 4;
   if (gapProne && jitter) return 'jitter';
   if (gapProne) return 'gap-prone';
   if (jitter) return 'jitter';
@@ -494,15 +495,12 @@ function probeBasedPreset(probe: M3U8ProbeResult): HlsPresetName {
 }
 
 function choosePreset(probe: M3U8ProbeResult, mem?: PresetMemEntry | null): HlsPresetName {
-  // 1. 记忆优先（成功过且未排除）
   if (mem && mem.successCount > 0 && mem.consecutiveFails < 2 && !mem.excludedPresets.includes(mem.presetName)) {
     return mem.presetName;
   }
-  // 2. ★ 吞吐极低 → 直接保守方案（webhtv：可信吞吐保守起步）
   if (probe.throughputBps > 0 && probe.throughputBps < 500_000) {
     return 'retry-heavy';
   }
-  // 3. 探测推荐
   return probeBasedPreset(probe);
 }
 
@@ -525,12 +523,14 @@ function generateCandidates(
 
   if (probe.ok) {
     const td = probe.targetDuration || 0;
+    const avg = probe.avgSegDuration || 0;
+    const targetOver = td > 0 && avg > 0 && td > avg * 1.15;
     if (probe.throughputBps > 0 && probe.throughputBps < 500_000) push('retry-heavy');
     if (probe.jitterScore > 0.3) push('jitter');
-    if (probe.firstFragMs > 5000) push('slow-first');
+    if (!targetOver && probe.firstFragMs > 5000) push('slow-first');
     if (probe.hasDiscontinuity || probe.hasByteRange) push('gap-prone');
     if (!probe.fragHasMedia) push('no-media');
-    if (td >= 6) push('slow-first');
+    if (!targetOver && td >= 6) push('slow-first');
     if (td <= 2) push('low-latency');
     if (probe.manifestMs > 4000) push('retry-heavy');
   }
@@ -842,10 +842,15 @@ const MAX_PRESET_SWITCHES = 8;
 const REPROBE_STUCK_TRIGGER = 15;
 const REPROBE_FRAG_ERR_TRIGGER = 4;
 
-// ★ 2026-12-19：underrun 滑动窗口（webhtv 风格：强风险样本才降档）
-const UNDERRUN_WINDOW_MS = 10_000;
-const UNDERRUN_DOWNGRADE_THRESHOLD = 3;
-const UNDERRUN_COOLDOWN_MS = 20_000;
+// ★ 2026-12-19 v2：underrun 强证据降档
+const UNDERRUN_WINDOW_MS = 15_000;         // 从 10s 提到 15s
+const UNDERRUN_DOWNGRADE_THRESHOLD = 5;    // 从 3 提到 5
+const UNDERRUN_COOLDOWN_MS = 30_000;       // 从 20s 提到 30s
+
+// ★ edgeChaser 参数
+const EDGE_CHASER_INTERVAL_MS = 250;
+const EDGE_CHASER_AHEAD_THRESHOLD = 0.4;   // 剩余 <0.4s 才推
+const EDGE_CHASER_MAX_STEP = 0.3;          // 单次最多推 0.3s
 
 // ★ 短流续播参数
 const SHORT_MP4_RETRY_MS = 300;
@@ -866,6 +871,7 @@ class LiveEngine {
   private watchdogTimer: number | null = null;
   private hevcFailTimer: number | null = null;
   private shortRenewTimer: number | null = null;
+  private edgeChaserTimer: number | null = null;
 
   private currentUrl = '';
   private currentFamily = '';
@@ -907,7 +913,7 @@ class LiveEngine {
   private reprobeInFlight = false;
   private lastProbeResult: M3U8ProbeResult | null = null;
 
-  // ★ 2026-12-19：underrun 滑动窗口
+  // underrun 滑动窗口
   private underrunWindow: number[] = [];
   private underrunDowngradeAt = 0;
 
@@ -1067,7 +1073,27 @@ class LiveEngine {
     if (this.presetSwitchCount >= 2) this.spawnProbe(this.currentUrl, true);
   }
 
-  // ★ 流畅度综合评估
+  // 判断当前是否在缓冲边缘
+  private isAtEdge(): boolean {
+    try {
+      const b = this.video.buffered;
+      if (b.length === 0) return false;
+      const end = b.end(b.length - 1);
+      return (end - this.video.currentTime) < 1.0;
+    } catch { return false; }
+  }
+
+  // 判断源是否健康（吞吐高、抖动低、分片够长）
+  private isHealthySource(): boolean {
+    const probe = this.lastProbeResult;
+    if (!probe || !probe.ok) return false;
+    const goodThroughput = probe.throughputBps === 0 || probe.throughputBps >= 2_000_000;
+    const goodJitter = probe.jitterScore < 0.2;
+    const goodSegments = probe.avgSegDuration >= 3;
+    return goodThroughput && goodJitter && goodSegments;
+  }
+
+  // 流畅度综合评估
   private evaluateFluency(): { fluent: boolean; score: number; reasons: string[] } {
     const reasons: string[] = [];
     let score = 100;
@@ -1097,9 +1123,21 @@ class LiveEngine {
     return { fluent: score >= 60, score, reasons };
   }
 
-  // ★ 2026-12-19：underrun 滑动窗口（强风险样本才降档）
+  // underrun 滑动窗口
   private recordUnderrun(source: string): void {
     if (this.destroyed || this.currentKind !== 'hls' || !this.hlsHasPlayedOnce) return;
+    if (this.isAtEdge()) {
+      tsDiag('hls.underrun.skip', { reason: 'atEdge', source, preset: this.currentPreset?.name });
+      return;
+    }
+    if (this.isHealthySource()) {
+      tsDiag('hls.underrun.skip', {
+        reason: 'healthySource', source, preset: this.currentPreset?.name,
+        throughputBps: this.lastProbeResult?.throughputBps,
+        jitterScore: this.lastProbeResult ? +this.lastProbeResult.jitterScore.toFixed(2) : undefined,
+      });
+      return;
+    }
     const now = Date.now();
     if (now - this.underrunDowngradeAt < UNDERRUN_COOLDOWN_MS) return;
 
@@ -1112,7 +1150,7 @@ class LiveEngine {
       this.underrunDowngradeAt = now;
       tsDiag('hls.underrun.window.downgrade', {
         key: presetKey(this.currentUrl), preset: this.currentPreset?.name, count, source,
-        windowMs: UNDERRUN_WINDOW_MS,
+        windowMs: UNDERRUN_WINDOW_MS, threshold: UNDERRUN_DOWNGRADE_THRESHOLD,
       });
       this.switchToNextPreset(`underrun-window×${count}`);
     }
@@ -1190,7 +1228,37 @@ class LiveEngine {
     }, SHORT_MP4_RETRY_MS);
   }
 
-  // ---------- HLS（★ 2026-12-19：起播加速 + liveSyncMode:'buffered'）----------
+  // ---------- edgeChaser（★ 2026-12-19 v2）----------
+  private startLiveEdgeChaser(): void {
+    this.stopLiveEdgeChaser();
+    const v = this.video;
+    this.edgeChaserTimer = window.setInterval(() => {
+      if (this.destroyed || this.currentKind !== 'hls' || this.currentMode !== 'live') return;
+      if (v.paused || !this.hlsHasPlayedOnce) return;
+      try {
+        const b = v.buffered;
+        if (!b.length) return;
+        const end = b.end(b.length - 1);
+        const ahead = end - v.currentTime;
+        if (ahead > 0 && ahead < EDGE_CHASER_AHEAD_THRESHOLD) {
+          const target = Math.min(end - 0.05, v.currentTime + EDGE_CHASER_MAX_STEP);
+          if (target > v.currentTime + 0.02) {
+            v.currentTime = target;
+            tsDiag('hls.edgeChaser.nudge', {
+              ahead: +ahead.toFixed(2), to: +target.toFixed(2), end: +end.toFixed(2),
+              preset: this.currentPreset?.name,
+            });
+          }
+        }
+      } catch { /* ignore */ }
+    }, EDGE_CHASER_INTERVAL_MS);
+  }
+
+  private stopLiveEdgeChaser(): void {
+    if (this.edgeChaserTimer != null) { window.clearInterval(this.edgeChaserTimer); this.edgeChaserTimer = null; }
+  }
+
+  // ---------- HLS（★ 2026-12-19 v2：targetOver 秒级同步 + edge 模式）----------
   private playHls(sourceUrl: string) {
     this.destroyHls();
     if (!Hls.isSupported()) { tsDiag('hls.unsupported'); this.playNative(sourceUrl); return; }
@@ -1198,28 +1266,32 @@ class LiveEngine {
     const probe = this.lastProbeResult;
 
     const targetDur = probe?.targetDuration || 0;
-    const isLowLatency = targetDur > 0 && targetDur <= 2;
-    const liveSync = isLowLatency ? Math.max(1, Math.round(preset.liveSyncDurationCount * 0.5)) : preset.liveSyncDurationCount;
-    const liveMaxLatency = isLowLatency ? Math.max(2, Math.round(preset.liveMaxLatencyDurationCount * 0.7)) : preset.liveMaxLatencyDurationCount;
-    const shouldEnableLowLatency = preset.enableLowLatency || isLowLatency || Boolean(probe?.hasMap && (probe?.segCount ?? 99) <= 10);
+    const avgDur = probe?.avgSegDuration || 0;
+    // ★ targetOver：targetDuration 明显大于实际分片时长
+    const targetOver = targetDur > 0 && avgDur > 0 && targetDur > avgDur * 1.15;
+    const healthy = this.isHealthySource();
+
+    // ★ 秒级同步参数（targetOver 源），否则用 count + cap
+    const liveSyncDurationSec = targetOver ? Math.max(1.5, avgDur * 0.5) : undefined;
+    const liveMaxLatencySec = targetOver ? Math.max(3, avgDur * 1.2) : undefined;
+    const liveSyncCount = targetOver ? undefined : Math.min(preset.liveSyncDurationCount, 2);
+    const liveMaxLatencyCount = targetOver ? undefined : Math.min(preset.liveMaxLatencyDurationCount, 4);
 
     tsDiag('hls.create', {
       sourceUrl: redactUrl(sourceUrl), preset: preset.name, presetDesc: preset.description,
       profile: getHlsProfile(sourceUrl),
-      liveSync, liveMaxLatency, shouldEnableLowLatency,
-      testBandwidth: false, liveSyncMode: 'buffered',
+      targetDur, avgDur, targetOver, healthy,
+      liveSyncDurationSec, liveMaxLatencySec, liveSyncCount, liveMaxLatencyCount,
+      liveSyncMode: 'edge',
     });
 
     const hls = new Hls({
       enableWorker: preset.name !== 'legacy',
-      lowLatencyMode: shouldEnableLowLatency,
+      lowLatencyMode: false,
       useNativeHLS: false,
-      // ★ 2026-12-19：起播加速
       testBandwidth: false,
-      initialLiveManifestSize: 1,
-      startFragPrefetch: true,
-      // ★ 2026-12-19：buffered 模式避免直播边缘跳转造成缓冲空洞
-      liveSyncMode: 'buffered',
+      // ★ edge 模式：偏离时直接跳到 liveSyncPosition，不反复试探空洞
+      liveSyncMode: 'edge',
       backBufferLength: 30,
       maxBufferLength: preset.maxBufferLength,
       maxMaxBufferLength: preset.maxMaxBufferLength,
@@ -1230,8 +1302,10 @@ class LiveEngine {
       skipBufferHolePadding: preset.skipBufferHolePadding,
       detectStallWithCurrentTimeMs: 2500,
       highBufferWatchdogPeriod: 3,
-      liveSyncDurationCount: liveSync,
-      liveMaxLatencyDurationCount: liveMaxLatency,
+      // ★ 秒级 / 计数级二选一
+      ...(liveSyncDurationSec !== undefined
+        ? { liveSyncDuration: liveSyncDurationSec, liveMaxLatencyDuration: liveMaxLatencySec }
+        : { liveSyncDurationCount: liveSyncCount, liveMaxLatencyDurationCount: liveMaxLatencyCount }),
       liveDurationInfinity: true,
       fragLoadingMaxRetry: preset.fragLoadingMaxRetry,
       fragLoadingRetryDelay: preset.fragLoadingRetryDelay,
@@ -1247,6 +1321,12 @@ class LiveEngine {
     this.hls = hls;
     hls.loadSource(sourceUrl);
     hls.attachMedia(this.video);
+
+    tsDiag('hls.syncConfig', {
+      liveSyncMode: 'edge',
+      liveSyncDurationSec, liveMaxLatencySec, liveSyncCount, liveMaxLatencyCount,
+      targetOver, healthy, preset: preset.name,
+    });
 
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
       tsDiag('hls.manifestParsed', { preset: preset.name });
@@ -1324,13 +1404,15 @@ class LiveEngine {
 
     this.startDiagnostics();
     this.startHlsWatchdog();
+    this.startLiveEdgeChaser();
   }
 
   private destroyHls() {
+    this.stopLiveEdgeChaser();
     if (this.hls) { try { this.hls.destroy(); } catch { /* ignore */ } this.hls = null; }
   }
 
-  // ---------- HLS 看门狗（★ 2026-12-19：stuck 起点即触发 underrun 窗口）----------
+  // ---------- HLS 看门狗 ----------
   private startHlsWatchdog() {
     if (this.watchdogTimer != null) { window.clearInterval(this.watchdogTimer); this.watchdogTimer = null; }
     const v = this.video;
@@ -1401,7 +1483,7 @@ class LiveEngine {
       if (Math.abs(v.currentTime - this.lastWatchdogTime) < 0.1) {
         this.stuckSeconds += 1;
         if (!atEdge) this.stallCountSinceStart += 1;
-        // ★ 2026-12-19：stuck 起点即记一次 underrun，滑动窗口尽早感知
+        // ★ stuck 起点即记一次 underrun（但 isAtEdge / isHealthySource 会跳过）
         if (!atEdge && this.stuckSeconds === 1) this.recordUnderrun('watchdog-stuck-start');
         if (!atEdge && this.stuckSeconds === REPROBE_STUCK_TRIGGER) this.switchToNextPreset(`stuck×${this.stuckSeconds}s`);
         if (atEdge) {
@@ -1702,7 +1784,6 @@ class LiveEngine {
       if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
       this.cb.onVideoError('');
     };
-    // ★ 2026-12-19：onWaiting 中记 underrun（带冷却，避免每秒重复）
     const onWaiting = () => {
       tsDiag('video.event.waiting');
       if (this.currentKind === 'hls' && this.hlsHasPlayedOnce) {
@@ -2106,7 +2187,7 @@ export default function LivePage() {
           播放方式：{playMode === 'vod' ? '点播' : '直播'}{playModeReason ? `（${playModeReason}）` : ''}
         </span>
         <button type="button" onClick={handleCopyDiag}
-          title="复制最近 800 条 TS 诊断日志到剪贴板"
+          title="复制最近 1200 条 TS 诊断日志到剪贴板"
           style={{ marginLeft: 12, padding: '2px 10px', borderRadius: 4, border: '1px solid #555', background: diagCopied ? '#2e7d32' : '#333', color: '#fff', fontSize: 12, cursor: 'pointer' }}>
           {diagCopied ? '✓ 已复制' : '📋 复制 TS 诊断日志'}
         </button>
