@@ -1,12 +1,6 @@
 // src/renderer/pages/LivePage.tsx
 // ★ 2026-12-18（修复 p3.php 短时动态 mp4 流：mpegts mp4 模式 + suspend/ended 自动续播）
-// ★ 2026-12-19（m3u8 优化：方案库扩展到 10 种；探测增强；记忆升级；动态候选；流畅度多轮检测）
-//   · 方案库：fast/normal/slow-first/gap-prone/no-media/low-latency/jitter/high-buffer/retry-heavy/legacy
-//   · 探测：M3U8ProbeResult 新增 jitterScore / avgSegDuration / bandwidthHint
-//   · 记忆：PresetMemEntry 新增 successCount / failCount / consecutiveFails / excludedPresets / probeFingerprint
-//   · 选择：choosePreset 优先记忆方案；generateCandidates 动态生成候选（不再固定 fallback 顺序）
-//   · 切换：不流畅 → markPresetFailure → 动态候选 → 下一个；候选耗尽则清空排除重来；连续失败≥3 降级到宽松方案；超过 MAX_PRESET_SWITCHES 用 high-buffer 终极兜底
-//   · 流畅度：beginFluencyWindow 改为"多轮评估 + 不流畅即切换"，evaluateFluency 综合 stall/readyState/缓冲评分
+// ★ 2026-12-19（m3u8 流畅优化：吞吐探测 + 起播加速 + liveSyncMode:'buffered' + underrun 滑动窗口降档 + 预设收敛）
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -113,26 +107,161 @@ interface M3U8ProbeResult {
   fragHasMedia: boolean;
   codecHint: string;
   reason: string;
-  // ★ 新增：用于方案选择的额外特征
-  jitterScore: number;      // 分片时长抖动（0-1），>0.5 认为抖动明显
+  jitterScore: number;      // 分片时长抖动（0-1）
   avgSegDuration: number;   // 平均分片时长
-  bandwidthHint: number;    // master playlist 的 BANDWIDTH 最大值（bps），0 表示未知
+  bandwidthHint: number;    // master playlist 的 BANDWIDTH 最大值（bps）
+  throughputBps: number;    // ★ 2026-12-19：采样前 3 片的总吞吐估计（bps）
+}
+
+function fetchWithTimeout(url: string, ms: number): Promise<Response> {
+  const ctrl = new AbortController();
+  const t = window.setTimeout(() => ctrl.abort(), ms);
+  return fetch(url, { signal: ctrl.signal, mode: 'cors', credentials: 'omit' })
+    .finally(() => window.clearTimeout(t));
+}
+
+function computeJitterScore(segDurations: number[], targetDuration: number): number {
+  if (segDurations.length < 2) return 0;
+  const minD = Math.min(...segDurations);
+  const maxD = Math.max(...segDurations);
+  if (maxD <= 0) return 0;
+  const range = (maxD - minD) / maxD;
+  return Math.min(1, Math.max(0, range));
+}
+
+function parseManifest(text: string) {
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  let targetDuration = 0;
+  const segDurations: number[] = [];
+  const segUrls: string[] = [];
+  let isLive = true, hasDiscontinuity = false, hasMap = false, hasByteRange = false, codecHint = '';
+  let pendingDur = -1;
+  let bandwidthHint = 0;
+  for (const line of lines) {
+    if (line.startsWith('#EXT-X-TARGETDURATION:')) {
+      const v = parseFloat(line.slice('#EXT-X-TARGETDURATION:'.length));
+      if (Number.isFinite(v)) targetDuration = v;
+    } else if (line.startsWith('#EXTINF:')) {
+      const v = parseFloat(line.slice('#EXTINF:'.length));
+      pendingDur = Number.isFinite(v) ? v : 0;
+    } else if (line.startsWith('#EXT-X-ENDLIST')) isLive = false;
+    else if (line.startsWith('#EXT-X-DISCONTINUITY')) hasDiscontinuity = true;
+    else if (line.startsWith('#EXT-X-MAP:')) hasMap = true;
+    else if (line.startsWith('#EXT-X-BYTERANGE:')) hasByteRange = true;
+    else if (line.startsWith('#EXT-X-STREAM-INF:')) {
+      if (!codecHint) {
+        const m = line.match(/CODECS="([^"]+)"/);
+        if (m) codecHint = m[1];
+      }
+      const bm = line.match(/BANDWIDTH=(\d+)/);
+      if (bm) {
+        const bw = parseInt(bm[1], 10);
+        if (Number.isFinite(bw) && bw > bandwidthHint) bandwidthHint = bw;
+      }
+    } else if (!line.startsWith('#') && pendingDur >= 0) {
+      segDurations.push(pendingDur); segUrls.push(line); pendingDur = -1;
+    }
+  }
+  return { targetDuration, segDurations, segUrls, isLive, hasDiscontinuity, hasMap, hasByteRange, codecHint, bandwidthHint };
+}
+
+function looksLikeMedia(buff: ArrayBuffer): boolean {
+  const u8 = new Uint8Array(buff.slice(0, 4096));
+  let tsCount = 0;
+  for (let i = 0; i < u8.length; i++) {
+    if (u8[i] === 0x47 && (i + 188 < u8.length ? u8[i + 188] === 0x47 : true)) tsCount++;
+  }
+  if (tsCount >= 2) return true;
+  for (let i = 0; i + 4 <= Math.min(u8.length, 64); i += 4) {
+    if (u8[i] === 0x66 && u8[i + 1] === 0x74 && u8[i + 2] === 0x79 && u8[i + 3] === 0x70) return true;
+  }
+  return false;
+}
+
+async function probeM3U8(url: string, timeoutMs = 8000): Promise<M3U8ProbeResult> {
+  const base: M3U8ProbeResult = {
+    ok: false, manifestMs: 0, firstFragMs: 0, targetDuration: 0, segDurations: [], segCount: 0,
+    isLive: true, hasDiscontinuity: false, hasMap: false, hasByteRange: false,
+    fragHasMedia: false, codecHint: '', reason: '',
+    jitterScore: 0, avgSegDuration: 0, bandwidthHint: 0, throughputBps: 0,
+  };
+  const t0 = Date.now();
+  let text = '';
+  try {
+    const res = await fetchWithTimeout(url, timeoutMs);
+    base.manifestMs = Date.now() - t0;
+    if (!res.ok) { base.reason = `manifest http ${res.status}`; return base; }
+    text = await res.text();
+  } catch (e) { base.reason = `manifest fetch fail: ${(e as Error)?.message || e}`; return base; }
+  if (!text.trim().startsWith('#EXTM3U')) { base.reason = 'not m3u8'; return base; }
+
+  const p = parseManifest(text);
+  base.targetDuration = p.targetDuration;
+  base.segDurations = p.segDurations;
+  base.segCount = p.segUrls.length;
+  base.isLive = p.isLive;
+  base.hasDiscontinuity = p.hasDiscontinuity;
+  base.hasMap = p.hasMap;
+  base.hasByteRange = p.hasByteRange;
+  base.codecHint = p.codecHint;
+  base.bandwidthHint = p.bandwidthHint;
+  base.avgSegDuration = p.segDurations.length > 0
+    ? p.segDurations.reduce((a, b) => a + b, 0) / p.segDurations.length
+    : 0;
+  base.jitterScore = computeJitterScore(p.segDurations, p.targetDuration);
+
+  const firstSegRel = p.segUrls[0];
+  if (!firstSegRel) { base.reason = 'no seg in manifest'; base.ok = true; return base; }
+
+  // ★ 2026-12-19：采样前 3 个分片，算可信吞吐（webhtv：可信吞吐保守起步）
+  const segUrlsToSample = p.segUrls.slice(0, 3);
+  let totalBytes = 0, totalMs = 0;
+  for (const rel of segUrlsToSample) {
+    let abs = rel;
+    try { abs = new URL(rel, url).toString(); } catch { /* keep */ }
+    const t = Date.now();
+    try {
+      const res = await fetchWithTimeout(abs, timeoutMs);
+      if (res.ok) {
+        const buf = await res.arrayBuffer();
+        totalBytes += buf.byteLength;
+        totalMs += Date.now() - t;
+      }
+    } catch { /* 单分片失败不影响整体 */ }
+  }
+  base.throughputBps = totalMs > 0 ? Math.round((totalBytes * 8 * 1000) / totalMs) : 0;
+
+  // 首片单独计时（TTFB 近似）
+  let firstSegAbs = firstSegRel;
+  try { firstSegAbs = new URL(firstSegRel, url).toString(); } catch { /* keep */ }
+  const t1 = Date.now();
+  try {
+    const res = await fetchWithTimeout(firstSegAbs, timeoutMs);
+    base.firstFragMs = Date.now() - t1;
+    if (res.ok) {
+      const buf = await res.arrayBuffer();
+      base.fragHasMedia = buf.byteLength > 0 && looksLikeMedia(buf);
+      if (!base.fragHasMedia) base.reason = 'first frag has no media';
+    } else base.reason = `first frag http ${res.status}`;
+  } catch (e) { base.firstFragMs = Date.now() - t1; base.reason = `first frag fetch fail: ${(e as Error)?.message || e}`; }
+  base.ok = true;
+  return base;
 }
 
 // ============================================================================
 // ===== 内置 HLS 播放方案（Preset）=====
 // ============================================================================
 type HlsPresetName =
-  | 'fast'          // 网络好、首片快
-  | 'normal'        // 默认均衡
-  | 'slow-first'    // 首片慢
-  | 'gap-prone'     // 分片时间戳不连续/有洞
-  | 'no-media'      // 首片无媒体
-  | 'low-latency'   // 低延迟，紧追直播边
-  | 'jitter'        // 网络抖动，大缓冲慢 nudge
-  | 'high-buffer'   // 最大缓冲抗卡顿（终极兜底）
-  | 'retry-heavy'   // 重试优先，慢但稳
-  | 'legacy';       // 兼容旧播放器（关闭 worker）
+  | 'fast'
+  | 'normal'
+  | 'slow-first'
+  | 'gap-prone'
+  | 'no-media'
+  | 'low-latency'
+  | 'jitter'
+  | 'high-buffer'
+  | 'retry-heavy'
+  | 'legacy';
 
 interface HlsPreset {
   name: HlsPresetName;
@@ -157,7 +286,7 @@ interface HlsPreset {
 const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
   fast: {
     name: 'fast',
-    description: '网络好、首片快：超时短、重试少、缓冲小，快速失败快速起播',
+    description: '首片快、网络好：超时短、重试少、缓冲小',
     fragLoadingTimeOut: 10000,
     fragLoadingMaxRetry: 4,
     fragLoadingRetryDelay: 800,
@@ -165,8 +294,8 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     nudgeMaxRetry: 15,
     nudgeOffset: 0.15,
     skipBufferHolePadding: 0.1,
-    maxBufferLength: 40,
-    maxMaxBufferLength: 60,
+    maxBufferLength: 30,
+    maxMaxBufferLength: 45,
     liveSyncDurationCount: 2,
     liveMaxLatencyDurationCount: 5,
     startPosition: -1,
@@ -176,7 +305,7 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
   },
   normal: {
     name: 'normal',
-    description: '默认：均衡参数',
+    description: '默认均衡参数',
     fragLoadingTimeOut: 15000,
     fragLoadingMaxRetry: 6,
     fragLoadingRetryDelay: 1000,
@@ -184,8 +313,8 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     nudgeMaxRetry: 20,
     nudgeOffset: 0.2,
     skipBufferHolePadding: 0.15,
-    maxBufferLength: 60,
-    maxMaxBufferLength: 90,
+    maxBufferLength: 30,
+    maxMaxBufferLength: 60,
     liveSyncDurationCount: 3,
     liveMaxLatencyDurationCount: 6,
     startPosition: -1,
@@ -195,7 +324,7 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
   },
   'slow-first': {
     name: 'slow-first',
-    description: '首片慢：超时长、重试少但间隔大、首片看门狗 25s',
+    description: '首片慢：超时长、首片看门狗 25s',
     fragLoadingTimeOut: 20000,
     fragLoadingMaxRetry: 5,
     fragLoadingRetryDelay: 1200,
@@ -203,8 +332,8 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     nudgeMaxRetry: 20,
     nudgeOffset: 0.2,
     skipBufferHolePadding: 0.15,
-    maxBufferLength: 60,
-    maxMaxBufferLength: 90,
+    maxBufferLength: 30,
+    maxMaxBufferLength: 60,
     liveSyncDurationCount: 3,
     liveMaxLatencyDurationCount: 6,
     startPosition: -1,
@@ -214,7 +343,7 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
   },
   'gap-prone': {
     name: 'gap-prone',
-    description: '分片时间戳不连续/有洞：更大洞容忍、更激进 nudge、更大缓冲',
+    description: '分片时间戳不连续/有洞：更大洞容忍、更激进 nudge',
     fragLoadingTimeOut: 16000,
     fragLoadingMaxRetry: 6,
     fragLoadingRetryDelay: 1000,
@@ -222,8 +351,8 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     nudgeMaxRetry: 25,
     nudgeOffset: 0.25,
     skipBufferHolePadding: 0.2,
-    maxBufferLength: 80,
-    maxMaxBufferLength: 120,
+    maxBufferLength: 45,
+    maxMaxBufferLength: 70,
     liveSyncDurationCount: 3,
     liveMaxLatencyDurationCount: 8,
     startPosition: -1,
@@ -233,7 +362,7 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
   },
   'no-media': {
     name: 'no-media',
-    description: '首片无媒体：跳过首片起播、坏片阈值低、更快升级重连',
+    description: '首片无媒体：跳过首片起播、坏片阈值低',
     fragLoadingTimeOut: 12000,
     fragLoadingMaxRetry: 4,
     fragLoadingRetryDelay: 800,
@@ -241,8 +370,8 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     nudgeMaxRetry: 22,
     nudgeOffset: 0.2,
     skipBufferHolePadding: 0.18,
-    maxBufferLength: 60,
-    maxMaxBufferLength: 90,
+    maxBufferLength: 30,
+    maxMaxBufferLength: 60,
     liveSyncDurationCount: 3,
     liveMaxLatencyDurationCount: 6,
     startPosition: 1,
@@ -252,7 +381,7 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
   },
   'low-latency': {
     name: 'low-latency',
-    description: '低延迟：紧追直播边、小 buffer、启用低延迟模式',
+    description: '低延迟：紧追直播边、小 buffer',
     fragLoadingTimeOut: 12000,
     fragLoadingMaxRetry: 5,
     fragLoadingRetryDelay: 800,
@@ -260,8 +389,8 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     nudgeMaxRetry: 18,
     nudgeOffset: 0.15,
     skipBufferHolePadding: 0.1,
-    maxBufferLength: 30,
-    maxMaxBufferLength: 45,
+    maxBufferLength: 20,
+    maxMaxBufferLength: 35,
     liveSyncDurationCount: 1,
     liveMaxLatencyDurationCount: 3,
     startPosition: -1,
@@ -271,7 +400,7 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
   },
   jitter: {
     name: 'jitter',
-    description: '网络抖动：大 buffer、容忍更大洞、慢 nudge、多缓冲抗抖动',
+    description: '网络抖动：大 buffer、容忍更大洞、慢 nudge',
     fragLoadingTimeOut: 18000,
     fragLoadingMaxRetry: 7,
     fragLoadingRetryDelay: 1500,
@@ -279,8 +408,8 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     nudgeMaxRetry: 28,
     nudgeOffset: 0.3,
     skipBufferHolePadding: 0.25,
-    maxBufferLength: 80,
-    maxMaxBufferLength: 120,
+    maxBufferLength: 45,
+    maxMaxBufferLength: 75,
     liveSyncDurationCount: 4,
     liveMaxLatencyDurationCount: 8,
     startPosition: -1,
@@ -288,47 +417,49 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     fragParsingErrorLimit: 8,
     enableLowLatency: false,
   },
+  // ★ 2026-12-19：收敛 buffer，避免无限堆 buffer 造成内存压力和卡顿循环
   'high-buffer': {
     name: 'high-buffer',
-    description: '高缓冲：最大缓冲、超长超时、多重重试抗卡顿（终极兜底）',
-    fragLoadingTimeOut: 25000,
-    fragLoadingMaxRetry: 10,
+    description: '高容忍兜底（有限队列，不再无限堆 buffer）',
+    fragLoadingTimeOut: 22000,
+    fragLoadingMaxRetry: 8,
     fragLoadingRetryDelay: 1500,
     maxBufferHole: 1.0,
     nudgeMaxRetry: 30,
     nudgeOffset: 0.3,
     skipBufferHolePadding: 0.3,
-    maxBufferLength: 100,
-    maxMaxBufferLength: 160,
+    maxBufferLength: 50,
+    maxMaxBufferLength: 80,
     liveSyncDurationCount: 5,
     liveMaxLatencyDurationCount: 10,
     startPosition: -1,
-    firstFragTimeoutMs: 30000,
-    fragParsingErrorLimit: 12,
+    firstFragTimeoutMs: 28000,
+    fragParsingErrorLimit: 10,
     enableLowLatency: false,
   },
+  // ★ 2026-12-19：收敛重试，避免无限重试造成循环卡顿
   'retry-heavy': {
     name: 'retry-heavy',
-    description: '重试优先：超长超时、多重重试、慢但稳',
-    fragLoadingTimeOut: 30000,
-    fragLoadingMaxRetry: 12,
-    fragLoadingRetryDelay: 2000,
+    description: '重试优先但有限（配合 underrun 降档）',
+    fragLoadingTimeOut: 25000,
+    fragLoadingMaxRetry: 8,
+    fragLoadingRetryDelay: 1500,
     maxBufferHole: 0.8,
-    nudgeMaxRetry: 30,
+    nudgeMaxRetry: 28,
     nudgeOffset: 0.3,
     skipBufferHolePadding: 0.25,
-    maxBufferLength: 80,
-    maxMaxBufferLength: 120,
+    maxBufferLength: 45,
+    maxMaxBufferLength: 75,
     liveSyncDurationCount: 4,
     liveMaxLatencyDurationCount: 8,
     startPosition: -1,
-    firstFragTimeoutMs: 35000,
-    fragParsingErrorLimit: 12,
+    firstFragTimeoutMs: 30000,
+    fragParsingErrorLimit: 10,
     enableLowLatency: false,
   },
   legacy: {
     name: 'legacy',
-    description: '兼容模式：关闭 worker、兼容旧浏览器',
+    description: '兼容旧浏览器：关闭 worker',
     fragLoadingTimeOut: 20000,
     fragLoadingMaxRetry: 8,
     fragLoadingRetryDelay: 1500,
@@ -336,8 +467,8 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
     nudgeMaxRetry: 25,
     nudgeOffset: 0.2,
     skipBufferHolePadding: 0.2,
-    maxBufferLength: 60,
-    maxMaxBufferLength: 90,
+    maxBufferLength: 30,
+    maxMaxBufferLength: 60,
     liveSyncDurationCount: 3,
     liveMaxLatencyDurationCount: 6,
     startPosition: -1,
@@ -347,7 +478,6 @@ const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
   },
 };
 
-// ★ 动态候选生成（不再用固定 fallback 顺序）
 function probeBasedPreset(probe: M3U8ProbeResult): HlsPresetName {
   const targetDur = probe.targetDuration || 0;
   if (probe.ok && !probe.fragHasMedia) return 'no-media';
@@ -365,10 +495,14 @@ function probeBasedPreset(probe: M3U8ProbeResult): HlsPresetName {
 
 function choosePreset(probe: M3U8ProbeResult, mem?: PresetMemEntry | null): HlsPresetName {
   // 1. 记忆优先（成功过且未排除）
-  if (mem && mem.successCount > 0 && mem.consecutiveFails < 2) {
-    if (!mem.excludedPresets.includes(mem.presetName)) return mem.presetName;
+  if (mem && mem.successCount > 0 && mem.consecutiveFails < 2 && !mem.excludedPresets.includes(mem.presetName)) {
+    return mem.presetName;
   }
-  // 2. 探测推荐
+  // 2. ★ 吞吐极低 → 直接保守方案（webhtv：可信吞吐保守起步）
+  if (probe.throughputBps > 0 && probe.throughputBps < 500_000) {
+    return 'retry-heavy';
+  }
+  // 3. 探测推荐
   return probeBasedPreset(probe);
 }
 
@@ -386,15 +520,12 @@ function generateCandidates(
     out.push(name);
   };
 
-  // 1. 记忆优先
-  if (mem && mem.successCount > 0 && mem.consecutiveFails < 2) {
-    push(mem.presetName);
-  }
-  // 2. 探测推荐
+  if (mem && mem.successCount > 0 && mem.consecutiveFails < 2) push(mem.presetName);
   push(probeBasedPreset(probe));
-  // 3. 特征补充
+
   if (probe.ok) {
     const td = probe.targetDuration || 0;
+    if (probe.throughputBps > 0 && probe.throughputBps < 500_000) push('retry-heavy');
     if (probe.jitterScore > 0.3) push('jitter');
     if (probe.firstFragMs > 5000) push('slow-first');
     if (probe.hasDiscontinuity || probe.hasByteRange) push('gap-prone');
@@ -403,14 +534,12 @@ function generateCandidates(
     if (td <= 2) push('low-latency');
     if (probe.manifestMs > 4000) push('retry-heavy');
   }
-  // 4. 连续失败降级：≥3 次直接切宽松方案
   if (mem && mem.consecutiveFails >= 3) {
     push('high-buffer');
     push('retry-heavy');
     push('legacy');
     return out;
   }
-  // 5. 通用兜底
   push('normal');
   push('fast');
   push('high-buffer');
@@ -570,122 +699,6 @@ function probeFingerprint(probe: M3U8ProbeResult): string {
   });
 }
 
-function fetchWithTimeout(url: string, ms: number): Promise<Response> {
-  const ctrl = new AbortController();
-  const t = window.setTimeout(() => ctrl.abort(), ms);
-  return fetch(url, { signal: ctrl.signal, mode: 'cors', credentials: 'omit' })
-    .finally(() => window.clearTimeout(t));
-}
-
-function computeJitterScore(segDurations: number[], targetDuration: number): number {
-  if (segDurations.length < 2) return 0;
-  const minD = Math.min(...segDurations);
-  const maxD = Math.max(...segDurations);
-  if (maxD <= 0) return 0;
-  const range = (maxD - minD) / maxD;
-  return Math.min(1, Math.max(0, range));
-}
-
-function parseManifest(text: string) {
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  let targetDuration = 0;
-  const segDurations: number[] = [];
-  const segUrls: string[] = [];
-  let isLive = true, hasDiscontinuity = false, hasMap = false, hasByteRange = false, codecHint = '';
-  let pendingDur = -1;
-  let bandwidthHint = 0;
-  for (const line of lines) {
-    if (line.startsWith('#EXT-X-TARGETDURATION:')) {
-      const v = parseFloat(line.slice('#EXT-X-TARGETDURATION:'.length));
-      if (Number.isFinite(v)) targetDuration = v;
-    } else if (line.startsWith('#EXTINF:')) {
-      const v = parseFloat(line.slice('#EXTINF:'.length));
-      pendingDur = Number.isFinite(v) ? v : 0;
-    } else if (line.startsWith('#EXT-X-ENDLIST')) isLive = false;
-    else if (line.startsWith('#EXT-X-DISCONTINUITY')) hasDiscontinuity = true;
-    else if (line.startsWith('#EXT-X-MAP:')) hasMap = true;
-    else if (line.startsWith('#EXT-X-BYTERANGE:')) hasByteRange = true;
-    else if (line.startsWith('#EXT-X-STREAM-INF:')) {
-      if (!codecHint) {
-        const m = line.match(/CODECS="([^"]+)"/);
-        if (m) codecHint = m[1];
-      }
-      const bm = line.match(/BANDWIDTH=(\d+)/);
-      if (bm) {
-        const bw = parseInt(bm[1], 10);
-        if (Number.isFinite(bw) && bw > bandwidthHint) bandwidthHint = bw;
-      }
-    } else if (!line.startsWith('#') && pendingDur >= 0) {
-      segDurations.push(pendingDur); segUrls.push(line); pendingDur = -1;
-    }
-  }
-  return { targetDuration, segDurations, segUrls, isLive, hasDiscontinuity, hasMap, hasByteRange, codecHint, bandwidthHint };
-}
-
-function looksLikeMedia(buff: ArrayBuffer): boolean {
-  const u8 = new Uint8Array(buff.slice(0, 4096));
-  let tsCount = 0;
-  for (let i = 0; i < u8.length; i++) {
-    if (u8[i] === 0x47 && (i + 188 < u8.length ? u8[i + 188] === 0x47 : true)) tsCount++;
-  }
-  if (tsCount >= 2) return true;
-  for (let i = 0; i + 4 <= Math.min(u8.length, 64); i += 4) {
-    if (u8[i] === 0x66 && u8[i + 1] === 0x74 && u8[i + 2] === 0x79 && u8[i + 3] === 0x70) return true;
-  }
-  return false;
-}
-
-async function probeM3U8(url: string, timeoutMs = 8000): Promise<M3U8ProbeResult> {
-  const base: M3U8ProbeResult = {
-    ok: false, manifestMs: 0, firstFragMs: 0, targetDuration: 0, segDurations: [], segCount: 0,
-    isLive: true, hasDiscontinuity: false, hasMap: false, hasByteRange: false,
-    fragHasMedia: false, codecHint: '', reason: '',
-    jitterScore: 0, avgSegDuration: 0, bandwidthHint: 0,
-  };
-  const t0 = Date.now();
-  let text = '';
-  try {
-    const res = await fetchWithTimeout(url, timeoutMs);
-    base.manifestMs = Date.now() - t0;
-    if (!res.ok) { base.reason = `manifest http ${res.status}`; return base; }
-    text = await res.text();
-  } catch (e) { base.reason = `manifest fetch fail: ${(e as Error)?.message || e}`; return base; }
-  if (!text.trim().startsWith('#EXTM3U')) { base.reason = 'not m3u8'; return base; }
-
-  const p = parseManifest(text);
-  base.targetDuration = p.targetDuration;
-  base.segDurations = p.segDurations;
-  base.segCount = p.segUrls.length;
-  base.isLive = p.isLive;
-  base.hasDiscontinuity = p.hasDiscontinuity;
-  base.hasMap = p.hasMap;
-  base.hasByteRange = p.hasByteRange;
-  base.codecHint = p.codecHint;
-  base.bandwidthHint = p.bandwidthHint;
-  base.avgSegDuration = p.segDurations.length > 0
-    ? p.segDurations.reduce((a, b) => a + b, 0) / p.segDurations.length
-    : 0;
-  base.jitterScore = computeJitterScore(p.segDurations, p.targetDuration);
-
-  const firstSegRel = p.segUrls[0];
-  if (!firstSegRel) { base.reason = 'no seg in manifest'; base.ok = true; return base; }
-
-  let firstSegAbs = firstSegRel;
-  try { firstSegAbs = new URL(firstSegRel, url).toString(); } catch { /* keep */ }
-  const t1 = Date.now();
-  try {
-    const res = await fetchWithTimeout(firstSegAbs, timeoutMs);
-    base.firstFragMs = Date.now() - t1;
-    if (res.ok) {
-      const buf = await res.arrayBuffer();
-      base.fragHasMedia = buf.byteLength > 0 && looksLikeMedia(buf);
-      if (!base.fragHasMedia) base.reason = 'first frag has no media';
-    } else base.reason = `first frag http ${res.status}`;
-  } catch (e) { base.firstFragMs = Date.now() - t1; base.reason = `first frag fetch fail: ${(e as Error)?.message || e}`; }
-  base.ok = true;
-  return base;
-}
-
 // ============================================================================
 // ===== HLS 源自适应 Profile =====
 // ============================================================================
@@ -822,12 +835,17 @@ const HLS_EDGE_WAIT_SECONDS = 10;
 const HLS_NO_FRAG_START_SECONDS = 25;
 const HLS_FRAG_PARSE_ERR_WINDOW_MS = 25000;
 
-const FLUENT_WINDOW_MS = 10000;             // 起播后首次流畅判定
-const FLUENCY_CHECK_INTERVAL_MS = 8000;     // 多轮观察间隔
+const FLUENT_WINDOW_MS = 10000;
+const FLUENCY_CHECK_INTERVAL_MS = 8000;
 const SWITCH_PRESET_MIN_INTERVAL_MS = 8000;
-const MAX_PRESET_SWITCHES = 8;              // ★ 扩容（原 4）
+const MAX_PRESET_SWITCHES = 8;
 const REPROBE_STUCK_TRIGGER = 15;
 const REPROBE_FRAG_ERR_TRIGGER = 4;
+
+// ★ 2026-12-19：underrun 滑动窗口（webhtv 风格：强风险样本才降档）
+const UNDERRUN_WINDOW_MS = 10_000;
+const UNDERRUN_DOWNGRADE_THRESHOLD = 3;
+const UNDERRUN_COOLDOWN_MS = 20_000;
 
 // ★ 短流续播参数
 const SHORT_MP4_RETRY_MS = 300;
@@ -888,6 +906,10 @@ class LiveEngine {
   private lastPresetSwitchAt = 0;
   private reprobeInFlight = false;
   private lastProbeResult: M3U8ProbeResult | null = null;
+
+  // ★ 2026-12-19：underrun 滑动窗口
+  private underrunWindow: number[] = [];
+  private underrunDowngradeAt = 0;
 
   private boundVideoListeners: Array<[string, EventListener]> = [];
 
@@ -968,6 +990,7 @@ class LiveEngine {
           jitterScore: +probe.jitterScore.toFixed(2),
           avgSegDuration: +probe.avgSegDuration.toFixed(2),
           bandwidthHint: probe.bandwidthHint,
+          throughputBps: probe.throughputBps,
           suggestedPreset: suggested, currentPreset: this.currentPreset?.name,
         });
         if (url !== this.currentUrl) return;
@@ -1004,10 +1027,8 @@ class LiveEngine {
     }
 
     const cur = this.currentPreset?.name ?? 'normal';
-    // 标记当前失败
     markPresetFailure(this.currentUrl, cur);
 
-    // 超过最大切换次数 → 使用 high-buffer 兜底
     if (this.presetSwitchCount >= MAX_PRESET_SWITCHES) {
       const fallback: HlsPresetName = 'high-buffer';
       if (cur === fallback) {
@@ -1023,7 +1044,6 @@ class LiveEngine {
       return;
     }
 
-    // 动态生成候选
     const mem = getPresetMem(this.currentUrl);
     const probe = this.lastProbeResult ?? mem?.lastProbe;
     let candidates = probe ? generateCandidates(probe, mem, cur) : [];
@@ -1044,7 +1064,6 @@ class LiveEngine {
     this.cb.onModeDetected?.(this.currentMode, `hls:${next}`);
     this.restartCurrent();
 
-    // 二次切换后强制重新探测
     if (this.presetSwitchCount >= 2) this.spawnProbe(this.currentUrl, true);
   }
 
@@ -1078,6 +1097,27 @@ class LiveEngine {
     return { fluent: score >= 60, score, reasons };
   }
 
+  // ★ 2026-12-19：underrun 滑动窗口（强风险样本才降档）
+  private recordUnderrun(source: string): void {
+    if (this.destroyed || this.currentKind !== 'hls' || !this.hlsHasPlayedOnce) return;
+    const now = Date.now();
+    if (now - this.underrunDowngradeAt < UNDERRUN_COOLDOWN_MS) return;
+
+    this.underrunWindow.push(now);
+    this.underrunWindow = this.underrunWindow.filter((t) => now - t <= UNDERRUN_WINDOW_MS);
+
+    if (this.underrunWindow.length >= UNDERRUN_DOWNGRADE_THRESHOLD) {
+      const count = this.underrunWindow.length;
+      this.underrunWindow = [];
+      this.underrunDowngradeAt = now;
+      tsDiag('hls.underrun.window.downgrade', {
+        key: presetKey(this.currentUrl), preset: this.currentPreset?.name, count, source,
+        windowMs: UNDERRUN_WINDOW_MS,
+      });
+      this.switchToNextPreset(`underrun-window×${count}`);
+    }
+  }
+
   private beginFluencyWindow(): void {
     this.clearFluentTimer();
     this.playStartedAt = Date.now();
@@ -1106,7 +1146,6 @@ class LiveEngine {
         return;
       }
 
-      // 不流畅
       if (round >= 1 || result.score < 40) {
         tsDiag('m3u8.fluency.notFluent', { key: presetKey(url), preset: presetName, ...result });
         markPresetFailure(url, presetName!);
@@ -1139,7 +1178,6 @@ class LiveEngine {
     this.safePlay();
   }
 
-  // ★ 短流续播
   private scheduleShortRenew(reason: string): void {
     if (this.destroyed || this.currentKind !== 'short-mp4') return;
     if (this.shortRenewTimer != null) return;
@@ -1152,18 +1190,36 @@ class LiveEngine {
     }, SHORT_MP4_RETRY_MS);
   }
 
-  // ---------- HLS ----------
+  // ---------- HLS（★ 2026-12-19：起播加速 + liveSyncMode:'buffered'）----------
   private playHls(sourceUrl: string) {
     this.destroyHls();
     if (!Hls.isSupported()) { tsDiag('hls.unsupported'); this.playNative(sourceUrl); return; }
     const preset = this.currentPreset ?? HLS_PRESETS.normal;
+    const probe = this.lastProbeResult;
 
-    tsDiag('hls.create', { sourceUrl: redactUrl(sourceUrl), preset: preset.name, presetDesc: preset.description, profile: getHlsProfile(sourceUrl) });
+    const targetDur = probe?.targetDuration || 0;
+    const isLowLatency = targetDur > 0 && targetDur <= 2;
+    const liveSync = isLowLatency ? Math.max(1, Math.round(preset.liveSyncDurationCount * 0.5)) : preset.liveSyncDurationCount;
+    const liveMaxLatency = isLowLatency ? Math.max(2, Math.round(preset.liveMaxLatencyDurationCount * 0.7)) : preset.liveMaxLatencyDurationCount;
+    const shouldEnableLowLatency = preset.enableLowLatency || isLowLatency || Boolean(probe?.hasMap && (probe?.segCount ?? 99) <= 10);
+
+    tsDiag('hls.create', {
+      sourceUrl: redactUrl(sourceUrl), preset: preset.name, presetDesc: preset.description,
+      profile: getHlsProfile(sourceUrl),
+      liveSync, liveMaxLatency, shouldEnableLowLatency,
+      testBandwidth: false, liveSyncMode: 'buffered',
+    });
 
     const hls = new Hls({
-      enableWorker: preset.name !== 'legacy',   // ★ legacy 关闭 worker
-      lowLatencyMode: preset.enableLowLatency,
+      enableWorker: preset.name !== 'legacy',
+      lowLatencyMode: shouldEnableLowLatency,
       useNativeHLS: false,
+      // ★ 2026-12-19：起播加速
+      testBandwidth: false,
+      initialLiveManifestSize: 1,
+      startFragPrefetch: true,
+      // ★ 2026-12-19：buffered 模式避免直播边缘跳转造成缓冲空洞
+      liveSyncMode: 'buffered',
       backBufferLength: 30,
       maxBufferLength: preset.maxBufferLength,
       maxMaxBufferLength: preset.maxMaxBufferLength,
@@ -1174,8 +1230,8 @@ class LiveEngine {
       skipBufferHolePadding: preset.skipBufferHolePadding,
       detectStallWithCurrentTimeMs: 2500,
       highBufferWatchdogPeriod: 3,
-      liveSyncDurationCount: preset.liveSyncDurationCount,
-      liveMaxLatencyDurationCount: preset.liveMaxLatencyDurationCount,
+      liveSyncDurationCount: liveSync,
+      liveMaxLatencyDurationCount: liveMaxLatency,
       liveDurationInfinity: true,
       fragLoadingMaxRetry: preset.fragLoadingMaxRetry,
       fragLoadingRetryDelay: preset.fragLoadingRetryDelay,
@@ -1216,9 +1272,15 @@ class LiveEngine {
       if (this.fragLoadedCount === 1) {
         const sinceFrag = this.fragLoadingFirstAt ? Date.now() - this.fragLoadingFirstAt : 0;
         tsDiag('hls.fragLoaded.first', { sinceFragLoadingMs: sinceFrag });
-        if (sinceFrag > 0 && !this.firstFragLoadedRecorded) { this.firstFragLoadedRecorded = true; recordHlsFirstFrag(this.currentUrl, sinceFrag); }
+        if (sinceFrag > 0 && !this.firstFragLoadedRecorded) {
+          this.firstFragLoadedRecorded = true;
+          recordHlsFirstFrag(this.currentUrl, sinceFrag);
+        }
       }
-      if (this.fragParsingErrors > 0) { tsDiag('hls.fragParsingError.recovered', { totalLoaded: this.fragLoadedCount }); this.fragParsingErrors = 0; }
+      if (this.fragParsingErrors > 0) {
+        tsDiag('hls.fragParsingError.recovered', { totalLoaded: this.fragLoadedCount });
+        this.fragParsingErrors = 0;
+      }
     });
 
     hls.on(Hls.Events.ERROR, (_evt: unknown, data: any) => {
@@ -1226,7 +1288,9 @@ class LiveEngine {
       if (details === 'fragParsingError') {
         this.fragParsingErrors += 1;
         tsDiag('hls.fragParsingError', { count: this.fragParsingErrors, reason: data?.reason, url: data?.url ? redactUrl(data.url) : undefined });
-        if (this.fragParsingErrors >= REPROBE_FRAG_ERR_TRIGGER && !this.reprobeInFlight) this.switchToNextPreset(`fragParsingError×${this.fragParsingErrors}`);
+        if (this.fragParsingErrors >= REPROBE_FRAG_ERR_TRIGGER && !this.reprobeInFlight) {
+          this.switchToNextPreset(`fragParsingError×${this.fragParsingErrors}`);
+        }
         const anchor = this.lastGoodFragAt || this.fragLoadingFirstAt || Date.now();
         const sinceLastGoodFrag = Date.now() - anchor;
         if (this.fragParsingErrors >= preset.fragParsingErrorLimit && sinceLastGoodFrag > HLS_FRAG_PARSE_ERR_WINDOW_MS && !this.destroyed) {
@@ -1241,15 +1305,21 @@ class LiveEngine {
       const BENIGN = new Set(['bufferStalledError', 'bufferSeekOverHole', 'bufferNudgeOnStall', 'bufferAppendNoProgress']);
       if (!data?.fatal && BENIGN.has(details)) {
         const now = Date.now();
-        if (now - this.lastBenignDiagAt > 30000) { this.lastBenignDiagAt = now; tsDiag('hls.error.benign', { details, reason: data?.reason }); }
+        if (now - this.lastBenignDiagAt > 30000) {
+          this.lastBenignDiagAt = now;
+          tsDiag('hls.error.benign', { details, reason: data?.reason });
+        }
         return;
       }
       tsDiag('hls.error', { fatal: data?.fatal, type: data?.type, details, reason: data?.reason, url: data?.url ? redactUrl(data.url) : undefined });
       if (this.destroyed) return;
       if (!data?.fatal) return;
-      if (data.type === Hls.ErrorTypes.NETWORK_ERROR) { try { hls.startLoad(); } catch { /* ignore */ } this.scheduleRetry(); }
-      else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) { try { hls.recoverMediaError(); } catch { /* ignore */ } }
-      else this.scheduleRetry();
+      if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+        try { hls.startLoad(); } catch { /* ignore */ }
+        this.scheduleRetry();
+      } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+        try { hls.recoverMediaError(); } catch { /* ignore */ }
+      } else this.scheduleRetry();
     });
 
     this.startDiagnostics();
@@ -1260,7 +1330,7 @@ class LiveEngine {
     if (this.hls) { try { this.hls.destroy(); } catch { /* ignore */ } this.hls = null; }
   }
 
-  // ---------- HLS 看门狗 ----------
+  // ---------- HLS 看门狗（★ 2026-12-19：stuck 起点即触发 underrun 窗口）----------
   private startHlsWatchdog() {
     if (this.watchdogTimer != null) { window.clearInterval(this.watchdogTimer); this.watchdogTimer = null; }
     const v = this.video;
@@ -1331,6 +1401,8 @@ class LiveEngine {
       if (Math.abs(v.currentTime - this.lastWatchdogTime) < 0.1) {
         this.stuckSeconds += 1;
         if (!atEdge) this.stallCountSinceStart += 1;
+        // ★ 2026-12-19：stuck 起点即记一次 underrun，滑动窗口尽早感知
+        if (!atEdge && this.stuckSeconds === 1) this.recordUnderrun('watchdog-stuck-start');
         if (!atEdge && this.stuckSeconds === REPROBE_STUCK_TRIGGER) this.switchToNextPreset(`stuck×${this.stuckSeconds}s`);
         if (atEdge) {
           edgeWaitSeconds += 1;
@@ -1349,7 +1421,7 @@ class LiveEngine {
     }, 1000);
   }
 
-  // ---------- TS / FLV / 短 MP4（原样保留） ----------
+  // ---------- TS / FLV / 短 MP4（原样保留）----------
   private async playMpegts(type: 'flv' | 'mpegts' | 'mp4', sourceUrl: string, mode: PlaybackMode) {
     this.destroyMpegts();
     this.firstCanPlaySeen = false;
@@ -1432,7 +1504,9 @@ class LiveEngine {
             return;
           }
           tsDiag(`mpegts.${name}`, info);
-          if (name === 'LOADING_COMPLETE' && type === 'mp4') this.scheduleShortRenew('mpegts.loadingComplete');
+          if (name === 'LOADING_COMPLETE' && type === 'mp4') {
+            this.scheduleShortRenew('mpegts.loadingComplete');
+          }
           if (name === 'ERROR' && !this.destroyed && this.currentMode === 'live' && !this.detectedHevc) {
             if (type === 'mp4') this.scheduleShortRenew('mpegts.error');
             else this.scheduleRetry();
@@ -1488,7 +1562,10 @@ class LiveEngine {
     else if (ahead > 8 && speed > 200) target = 1.05;
     if (Math.abs(v.playbackRate - target) > 0.01) {
       v.playbackRate = target;
-      if (Math.abs(this.lastRateLogged - target) > 0.01) { this.lastRateLogged = target; tsDiag('rate.change', { to: target, ahead: +ahead.toFixed(2), stuck: stuckSeconds, speed: +speed.toFixed(0) }); }
+      if (Math.abs(this.lastRateLogged - target) > 0.01) {
+        this.lastRateLogged = target;
+        tsDiag('rate.change', { to: target, ahead: +ahead.toFixed(2), stuck: stuckSeconds, speed: +speed.toFixed(0) });
+      }
     }
   }
 
@@ -1625,9 +1702,13 @@ class LiveEngine {
       if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
       this.cb.onVideoError('');
     };
+    // ★ 2026-12-19：onWaiting 中记 underrun（带冷却，避免每秒重复）
     const onWaiting = () => {
       tsDiag('video.event.waiting');
-      if (this.currentKind === 'hls' && this.hlsHasPlayedOnce) this.stallCountSinceStart += 1;
+      if (this.currentKind === 'hls' && this.hlsHasPlayedOnce) {
+        this.stallCountSinceStart += 1;
+        this.recordUnderrun('video-waiting');
+      }
     };
     const onStalled = () => {
       tsDiag('video.event.stalled');
@@ -1705,6 +1786,8 @@ class LiveEngine {
     this.fluencyChecked = false;
     this.presetSwitchCount = 0;
     this.lastPresetSwitchAt = 0;
+    this.underrunWindow = [];
+    this.underrunDowngradeAt = 0;
     if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
   }
 
