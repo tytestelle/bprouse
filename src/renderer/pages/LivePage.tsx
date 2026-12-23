@@ -1,14 +1,13 @@
 // src/renderer/pages/LivePage.tsx
-// ★ 2026-12-23 m3u8 流畅修复版 v2
+// ★ 2026-12-23 m3u8 流畅修复版 v3
 // 保留：TS/FLV/mpegts 全部逻辑、HEVC 检测、断线重连、诊断日志、EPG、订阅、切频道/切线路
-// 修复 m3u8：
-//   1. 恢复 liveDurationInfinity: true  ← 上轮漏掉的关键项，缺失会让 duration=30/40
-//      导致 sliding window 更新时 currentTime 跳到 buffer 之外
-//   2. liveSyncDurationCount 从 3 降为 2（targetDuration 报告 6 但实际 5，3 会算到 7.01，
-//      而缓冲从 11.61 开始，hole 4.6s）
-//   3. 新增 FRAG_BUFFERED 事件主动 nudge：currentTime 落 buffer 外时拉回 buffer 内
-//   4. probe 延后 3 秒避免与 hls.js 并发导致限流（日志显示 probe 69ms vs hls 14188ms）
-//   5. evaluateFluency 增加 buffer 非空门槛（避免空 buffer 时误判 fluent）
+// 只修 m3u8：
+//   - 完全使用 hls.js 默认 live 策略（不覆盖 liveSyncDurationCount / liveMaxLatencyDurationCount
+//     / startPosition / liveDurationInfinity），根因是服务端 targetDuration=6 与实际 5s 不符，
+//     任何基于 targetDuration 的 sync 计算都会偏移，导致 hls.js 主动 seek 到 buffer 外
+//   - 去掉主动 nudge 和 edgeChaser（与 hls.js 内部 seek 冲突）
+//   - 缩短 watchdog 阈值，卡住时更快触发 scheduleRetry
+//   - probe 延后 5s 避免首片并发限流
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -216,7 +215,7 @@ async function probeM3U8(url: string): Promise<M3U8ProbeResult> {
 }
 
 // ============================================================================
-// ===== HLS 预设（结构保留，实际固定 normal）=====
+// ===== HLS 预设（结构保留，仅 normal 实际使用）=====
 // ============================================================================
 type HlsPresetName = 'fast' | 'normal' | 'slow-first' | 'gap-prone' | 'no-media' | 'low-latency' | 'jitter' | 'high-buffer' | 'retry-heavy' | 'legacy';
 interface HlsPreset {
@@ -230,15 +229,15 @@ interface HlsPreset {
 }
 const HLS_PRESETS: Record<HlsPresetName, HlsPreset> = {
   fast: { name: 'fast', description: '首片快、网络好', fragLoadingTimeOut: 15000, fragLoadingMaxRetry: 5, fragLoadingRetryDelay: 800, maxBufferHole: 1.0, nudgeMaxRetry: 20, nudgeOffset: 0.2, skipBufferHolePadding: 0.15, maxBufferLength: 60, maxMaxBufferLength: 90, liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 5, startPosition: -1, firstFragTimeoutMs: 15000, fragParsingErrorLimit: 8, enableLowLatency: false },
-  normal: { name: 'normal', description: '默认均衡', fragLoadingTimeOut: 20000, fragLoadingMaxRetry: 6, fragLoadingRetryDelay: 1000, maxBufferHole: 1.2, nudgeMaxRetry: 24, nudgeOffset: 0.25, skipBufferHolePadding: 0.2, maxBufferLength: 60, maxMaxBufferLength: 90, liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 4, startPosition: -1, firstFragTimeoutMs: 25000, fragParsingErrorLimit: 10, enableLowLatency: false },
-  'slow-first': { name: 'slow-first', description: '首片慢：超时长', fragLoadingTimeOut: 30000, fragLoadingMaxRetry: 6, fragLoadingRetryDelay: 1500, maxBufferHole: 1.2, nudgeMaxRetry: 24, nudgeOffset: 0.25, skipBufferHolePadding: 0.2, maxBufferLength: 75, maxMaxBufferLength: 120, liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 4, startPosition: -1, firstFragTimeoutMs: 35000, fragParsingErrorLimit: 10, enableLowLatency: false },
-  'gap-prone': { name: 'gap-prone', description: '分片有洞', fragLoadingTimeOut: 20000, fragLoadingMaxRetry: 6, fragLoadingRetryDelay: 1000, maxBufferHole: 2.0, nudgeMaxRetry: 30, nudgeOffset: 0.3, skipBufferHolePadding: 0.25, maxBufferLength: 75, maxMaxBufferLength: 120, liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 4, startPosition: -1, firstFragTimeoutMs: 25000, fragParsingErrorLimit: 10, enableLowLatency: false },
-  'no-media': { name: 'no-media', description: '首片无媒体', fragLoadingTimeOut: 18000, fragLoadingMaxRetry: 5, fragLoadingRetryDelay: 900, maxBufferHole: 1.2, nudgeMaxRetry: 24, nudgeOffset: 0.25, skipBufferHolePadding: 0.2, maxBufferLength: 60, maxMaxBufferLength: 90, liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 4, startPosition: -1, firstFragTimeoutMs: 18000, fragParsingErrorLimit: 6, enableLowLatency: false },
-  'low-latency': { name: 'low-latency', description: '低延迟', fragLoadingTimeOut: 15000, fragLoadingMaxRetry: 5, fragLoadingRetryDelay: 800, maxBufferHole: 0.8, nudgeMaxRetry: 20, nudgeOffset: 0.2, skipBufferHolePadding: 0.15, maxBufferLength: 30, maxMaxBufferLength: 45, liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 3, startPosition: -1, firstFragTimeoutMs: 15000, fragParsingErrorLimit: 8, enableLowLatency: true },
-  jitter: { name: 'jitter', description: '网络抖动', fragLoadingTimeOut: 25000, fragLoadingMaxRetry: 7, fragLoadingRetryDelay: 1500, maxBufferHole: 1.8, nudgeMaxRetry: 30, nudgeOffset: 0.35, skipBufferHolePadding: 0.3, maxBufferLength: 75, maxMaxBufferLength: 120, liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 4, startPosition: -1, firstFragTimeoutMs: 28000, fragParsingErrorLimit: 10, enableLowLatency: false },
-  'high-buffer': { name: 'high-buffer', description: '高容忍兜底', fragLoadingTimeOut: 30000, fragLoadingMaxRetry: 8, fragLoadingRetryDelay: 1500, maxBufferHole: 2.2, nudgeMaxRetry: 35, nudgeOffset: 0.35, skipBufferHolePadding: 0.35, maxBufferLength: 90, maxMaxBufferLength: 150, liveSyncDurationCount: 3, liveMaxLatencyDurationCount: 6, startPosition: -1, firstFragTimeoutMs: 35000, fragParsingErrorLimit: 12, enableLowLatency: false },
-  'retry-heavy': { name: 'retry-heavy', description: '重试优先', fragLoadingTimeOut: 35000, fragLoadingMaxRetry: 8, fragLoadingRetryDelay: 1500, maxBufferHole: 1.8, nudgeMaxRetry: 30, nudgeOffset: 0.35, skipBufferHolePadding: 0.3, maxBufferLength: 75, maxMaxBufferLength: 120, liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 4, startPosition: -1, firstFragTimeoutMs: 40000, fragParsingErrorLimit: 12, enableLowLatency: false },
-  legacy: { name: 'legacy', description: '兼容模式', fragLoadingTimeOut: 25000, fragLoadingMaxRetry: 8, fragLoadingRetryDelay: 1500, maxBufferHole: 1.5, nudgeMaxRetry: 28, nudgeOffset: 0.25, skipBufferHolePadding: 0.25, maxBufferLength: 60, maxMaxBufferLength: 90, liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 4, startPosition: -1, firstFragTimeoutMs: 25000, fragParsingErrorLimit: 10, enableLowLatency: false },
+  normal: { name: 'normal', description: '默认均衡', fragLoadingTimeOut: 20000, fragLoadingMaxRetry: 6, fragLoadingRetryDelay: 1000, maxBufferHole: 1.2, nudgeMaxRetry: 24, nudgeOffset: 0.25, skipBufferHolePadding: 0.2, maxBufferLength: 60, maxMaxBufferLength: 120, liveSyncDurationCount: 3, liveMaxLatencyDurationCount: 6, startPosition: -1, firstFragTimeoutMs: 25000, fragParsingErrorLimit: 10, enableLowLatency: false },
+  'slow-first': { name: 'slow-first', description: '首片慢：超时长', fragLoadingTimeOut: 30000, fragLoadingMaxRetry: 6, fragLoadingRetryDelay: 1500, maxBufferHole: 1.2, nudgeMaxRetry: 24, nudgeOffset: 0.25, skipBufferHolePadding: 0.2, maxBufferLength: 75, maxMaxBufferLength: 120, liveSyncDurationCount: 3, liveMaxLatencyDurationCount: 6, startPosition: -1, firstFragTimeoutMs: 35000, fragParsingErrorLimit: 10, enableLowLatency: false },
+  'gap-prone': { name: 'gap-prone', description: '分片有洞', fragLoadingTimeOut: 20000, fragLoadingMaxRetry: 6, fragLoadingRetryDelay: 1000, maxBufferHole: 2.0, nudgeMaxRetry: 30, nudgeOffset: 0.3, skipBufferHolePadding: 0.25, maxBufferLength: 75, maxMaxBufferLength: 120, liveSyncDurationCount: 3, liveMaxLatencyDurationCount: 6, startPosition: -1, firstFragTimeoutMs: 25000, fragParsingErrorLimit: 10, enableLowLatency: false },
+  'no-media': { name: 'no-media', description: '首片无媒体', fragLoadingTimeOut: 18000, fragLoadingMaxRetry: 5, fragLoadingRetryDelay: 900, maxBufferHole: 1.2, nudgeMaxRetry: 24, nudgeOffset: 0.25, skipBufferHolePadding: 0.2, maxBufferLength: 60, maxMaxBufferLength: 90, liveSyncDurationCount: 3, liveMaxLatencyDurationCount: 6, startPosition: -1, firstFragTimeoutMs: 18000, fragParsingErrorLimit: 6, enableLowLatency: false },
+  'low-latency': { name: 'low-latency', description: '低延迟', fragLoadingTimeOut: 15000, fragLoadingMaxRetry: 5, fragLoadingRetryDelay: 800, maxBufferHole: 0.8, nudgeMaxRetry: 20, nudgeOffset: 0.2, skipBufferHolePadding: 0.15, maxBufferLength: 30, maxMaxBufferLength: 45, liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 4, startPosition: -1, firstFragTimeoutMs: 15000, fragParsingErrorLimit: 8, enableLowLatency: true },
+  jitter: { name: 'jitter', description: '网络抖动', fragLoadingTimeOut: 25000, fragLoadingMaxRetry: 7, fragLoadingRetryDelay: 1500, maxBufferHole: 1.8, nudgeMaxRetry: 30, nudgeOffset: 0.35, skipBufferHolePadding: 0.3, maxBufferLength: 75, maxMaxBufferLength: 120, liveSyncDurationCount: 3, liveMaxLatencyDurationCount: 6, startPosition: -1, firstFragTimeoutMs: 28000, fragParsingErrorLimit: 10, enableLowLatency: false },
+  'high-buffer': { name: 'high-buffer', description: '高容忍兜底', fragLoadingTimeOut: 30000, fragLoadingMaxRetry: 8, fragLoadingRetryDelay: 1500, maxBufferHole: 2.2, nudgeMaxRetry: 35, nudgeOffset: 0.35, skipBufferHolePadding: 0.35, maxBufferLength: 90, maxMaxBufferLength: 150, liveSyncDurationCount: 4, liveMaxLatencyDurationCount: 8, startPosition: -1, firstFragTimeoutMs: 35000, fragParsingErrorLimit: 12, enableLowLatency: false },
+  'retry-heavy': { name: 'retry-heavy', description: '重试优先', fragLoadingTimeOut: 35000, fragLoadingMaxRetry: 8, fragLoadingRetryDelay: 1500, maxBufferHole: 1.8, nudgeMaxRetry: 30, nudgeOffset: 0.35, skipBufferHolePadding: 0.3, maxBufferLength: 75, maxMaxBufferLength: 120, liveSyncDurationCount: 3, liveMaxLatencyDurationCount: 6, startPosition: -1, firstFragTimeoutMs: 40000, fragParsingErrorLimit: 12, enableLowLatency: false },
+  legacy: { name: 'legacy', description: '兼容模式', fragLoadingTimeOut: 25000, fragLoadingMaxRetry: 8, fragLoadingRetryDelay: 1500, maxBufferHole: 1.5, nudgeMaxRetry: 28, nudgeOffset: 0.25, skipBufferHolePadding: 0.25, maxBufferLength: 60, maxMaxBufferLength: 90, liveSyncDurationCount: 3, liveMaxLatencyDurationCount: 6, startPosition: -1, firstFragTimeoutMs: 25000, fragParsingErrorLimit: 10, enableLowLatency: false },
 };
 
 // ============================================================================
@@ -419,20 +418,18 @@ const HEVC_MIDSTREAM_STUCK_SECONDS = 11;
 const RETRY_INTERVAL_MS = 2000;
 const SLOW_SPEED_THRESHOLD = 150;
 const SLOW_SPEED_DURATION = 8;
-const HLS_FIRST_FRAME_GRACE_SECONDS = 60;
-const HLS_APPEND_STUCK_SECONDS = 30;
-const HLS_NO_METADATA_SECONDS = 45;
-const HLS_MIDSTREAM_STUCK_SECONDS = 35;
-const HLS_RETRY_INTERVAL_MS = 6000;
-const HLS_EDGE_WAIT_SECONDS = 12;
-const HLS_NO_FRAG_START_SECONDS = 25;
+// m3u8 watchdog 阈值（缩短，从 60/35 改为 30/15，卡住更快恢复）
+const HLS_FIRST_FRAME_GRACE_SECONDS = 30;
+const HLS_APPEND_STUCK_SECONDS = 25;
+const HLS_NO_METADATA_SECONDS = 40;
+const HLS_MIDSTREAM_STUCK_SECONDS = 15;
+const HLS_RETRY_INTERVAL_MS = 5000;
+const HLS_EDGE_WAIT_SECONDS = 8;
+const HLS_NO_FRAG_START_SECONDS = 20;
 const HLS_FRAG_PARSE_ERR_WINDOW_MS = 25000;
 const FLUENT_WINDOW_MS = 12000;
 const FLUENCY_CHECK_INTERVAL_MS = 10000;
-const REPROBE_STUCK_TRIGGER = 20;
-const EDGE_CHASER_INTERVAL_MS = 1000;
-const EDGE_CHASER_BEHIND_THRESHOLD = 12;
-const EDGE_CHASER_STALL_CHECKS = 8;
+const REPROBE_STUCK_TRIGGER = 12;
 const SHORT_MP4_RETRY_MS = 300;
 const SHORT_MP4_NEAR_END_SECONDS = 2.0;
 const SHORT_MP4_SUSPEND_GRACE_MS = 800;
@@ -443,7 +440,6 @@ class LiveEngine {
   private retryTimer: number | null = null; private lastRetryAt = 0;
   private diagTimer: number | null = null; private watchdogTimer: number | null = null;
   private hevcFailTimer: number | null = null; private shortRenewTimer: number | null = null;
-  private edgeChaserTimer: number | null = null;
   private probeDelayTimer: number | null = null;
   private currentUrl = ''; private currentFamily = '';
   private currentKind: MediaKind = 'unknown'; private currentMode: PlaybackMode = 'live';
@@ -459,11 +455,9 @@ class LiveEngine {
   private playStartedAt = 0; private stallCountSinceStart = 0;
   private fluencyChecked = false; private fluentTimer: number | null = null;
   private reprobeInFlight = false; private lastProbeResult: M3U8ProbeResult | null = null;
-  private lastChaserEnd = 0; private chaserStallCount = 0;
   private mediaRecoverAttempts = 0; private lastMediaRecoverAt = 0;
   private badFragCounts = new Map<string, number>();
   private boundVideoListeners: Array<[string, EventListener]> = [];
-  private hlsNudgeCount = 0;
 
   constructor(video: HTMLVideoElement, cb: EngineCallbacks) {
     this.video = video; this.cb = cb; this.bindVideoEvents();
@@ -495,13 +489,13 @@ class LiveEngine {
     this.currentPreset = HLS_PRESETS.normal;
     tsDiag('m3u8.preset.default', { key: presetKey(url), preset: 'normal', reason: 'forced-normal' });
     this.playHls(url);
-    // 延迟 3 秒再跑 probe，避免与 hls.js 并发限流
+    // 延后 5 秒再跑 probe，避免与服务端首片并发限流
     if (this.probeDelayTimer != null) { window.clearTimeout(this.probeDelayTimer); this.probeDelayTimer = null; }
     this.probeDelayTimer = window.setTimeout(() => {
       this.probeDelayTimer = null;
       if (this.destroyed || this.currentUrl !== url) return;
       this.spawnProbe(url);
-    }, 3000);
+    }, 5000);
   }
 
   private spawnProbe(url: string): void {
@@ -557,8 +551,17 @@ class LiveEngine {
     const v = this.video;
     try {
       const b = v.buffered;
-      if (b.length) { const ahead = b.end(b.length - 1) - v.currentTime; if (ahead < 0.5) { score -= 15; reasons.push(`buffer=${ahead.toFixed(1)}s`); } }
-      else { score -= 10; reasons.push('emptyBuffer'); }
+      if (b.length) {
+        // 找包含 currentTime 或最接近的 range 来算 ahead
+        let ahead = -1;
+        for (let i = 0; i < b.length; i++) {
+          if (v.currentTime >= b.start(i) - 0.5 && v.currentTime <= b.end(i) + 0.5) {
+            ahead = Math.max(ahead, b.end(i) - v.currentTime);
+          }
+        }
+        if (ahead < 0) ahead = b.end(b.length - 1) - v.currentTime;
+        if (ahead < 0.5) { score -= 15; reasons.push(`buffer=${ahead.toFixed(1)}s`); }
+      } else { score -= 10; reasons.push('emptyBuffer'); }
     } catch { /* ignore */ }
     return { fluent: score >= 60, pending: false, score, reasons };
   }
@@ -620,34 +623,8 @@ class LiveEngine {
       tsDiag('shortmp4.renew.fire', { reason }); this.restartCurrent();
     }, SHORT_MP4_RETRY_MS);
   }
-  private startLiveEdgeChaser(): void {
-    this.stopLiveEdgeChaser();
-    this.lastChaserEnd = 0; this.chaserStallCount = 0;
-    const v = this.video;
-    this.edgeChaserTimer = window.setInterval(() => {
-      if (this.destroyed || this.currentKind !== 'hls' || this.currentMode !== 'live') return;
-      if (v.paused || !this.hlsHasPlayedOnce) return;
-      try {
-        const b = v.buffered; if (!b.length) return;
-        const end = b.end(b.length - 1); const behind = end - v.currentTime;
-        if (end > this.lastChaserEnd + 0.5) { this.chaserStallCount = 0; this.lastChaserEnd = end; }
-        else { this.chaserStallCount += 1; }
-        if (behind > EDGE_CHASER_BEHIND_THRESHOLD && this.chaserStallCount >= EDGE_CHASER_STALL_CHECKS) {
-          const target = Math.max(v.currentTime, end - 3);
-          if (target > v.currentTime + 1) {
-            v.currentTime = target; this.chaserStallCount = 0;
-            tsDiag('hls.edgeChaser.catchup', { behind: +behind.toFixed(2), to: +target.toFixed(2), end: +end.toFixed(2), preset: this.currentPreset?.name });
-          }
-        }
-      } catch { /* ignore */ }
-    }, EDGE_CHASER_INTERVAL_MS);
-  }
-  private stopLiveEdgeChaser(): void {
-    if (this.edgeChaserTimer != null) { window.clearInterval(this.edgeChaserTimer); this.edgeChaserTimer = null; }
-    this.lastChaserEnd = 0; this.chaserStallCount = 0;
-  }
 
-  // ---------- HLS ----------
+  // ---------- HLS（关键：使用 hls.js 默认 live 策略，不做任何 live 相关覆盖）----------
   private playHls(sourceUrl: string) {
     this.destroyHls();
     if (!Hls.isSupported()) { tsDiag('hls.unsupported'); this.playNative(sourceUrl); return; }
@@ -655,7 +632,6 @@ class LiveEngine {
     this.mediaRecoverAttempts = 0;
     this.lastMediaRecoverAt = 0;
     this.badFragCounts.clear();
-    this.hlsNudgeCount = 0;
 
     const targetPlayUrl = this.lastProbeResult?.resolvedUrl || sourceUrl;
 
@@ -664,35 +640,30 @@ class LiveEngine {
       mode: this.currentMode,
       preset: preset.name,
       presetDesc: preset.description,
-      liveDurationInfinity: true,
-      liveSyncDurationCount: preset.liveSyncDurationCount,
-      liveMaxLatencyDurationCount: preset.liveMaxLatencyDurationCount,
+      note: 'default-live-policy',
     });
 
-    // 关键修复：
-    //   1. liveDurationInfinity: true  ← 恢复！缺它会让 duration=30/40（滑动窗长），
-    //      滑动窗更新时 video 元素 currentTime 被重新计算 → 落到 buffer 外
-    //   2. liveSyncDurationCount: 2（普通 normal 预设已设）
-    //      targetDuration 报 6 但实际 5，3×6=18 会算到 7.01，而 buffer 从 11.61 起 →
-    //      4.6s hole。降为 2 后 syncPosition=25-12=13，落在分片 3 内
-    //   3. 其余保持标准 hls.js 选项
+    // ★ 关键修复：完全使用 hls.js 默认 live 策略
+    //   - 不设 liveSyncDurationCount（默认 3）
+    //   - 不设 liveMaxLatencyDurationCount（默认 Infinity，永不主动追 live edge）
+    //   - 不设 startPosition（默认 -1）
+    //   - 不设 liveDurationInfinity（默认 false，MSE 用真实 duration）
+    //   - 不设 maxLiveSyncPlaybackRate（默认 1.5，但只在超 maxLatency 时触发）
+    //   根因：服务端 targetDuration=6 与实际 5s 不符，任何基于 targetDuration 的
+    //   sync 位置计算都会偏移，导致 hls.js 主动 seek 到 buffer 外，触发"卡-恢复-卡"循环
     const hls = new Hls({
       enableWorker: true,
-      lowLatencyMode: preset.enableLowLatency,
+      lowLatencyMode: false,
       useNativeHLS: false,
-      liveDurationInfinity: true,  // ★ 关键
-      liveSyncDurationCount: preset.liveSyncDurationCount,
-      liveMaxLatencyDurationCount: preset.liveMaxLatencyDurationCount,
-      startPosition: -1,
-      backBufferLength: 30,
-      maxBufferLength: preset.maxBufferLength,
-      maxMaxBufferLength: preset.maxMaxBufferLength,
-      maxBufferHole: preset.maxBufferHole,
-      nudgeMaxRetry: preset.nudgeMaxRetry,
-      nudgeOffset: preset.nudgeOffset,
-      fragLoadingMaxRetry: preset.fragLoadingMaxRetry,
-      fragLoadingRetryDelay: preset.fragLoadingRetryDelay,
-      fragLoadingTimeOut: preset.fragLoadingTimeOut,
+      backBufferLength: 60,
+      maxBufferLength: 60,
+      maxMaxBufferLength: 120,
+      maxBufferHole: 1.0,
+      nudgeMaxRetry: 24,
+      nudgeOffset: 0.25,
+      fragLoadingMaxRetry: 6,
+      fragLoadingRetryDelay: 1000,
+      fragLoadingTimeOut: 20000,
       manifestLoadingTimeOut: 15000,
       manifestLoadingMaxRetry: 4,
       manifestLoadingRetryDelay: 1000,
@@ -725,32 +696,7 @@ class LiveEngine {
         tsDiag('hls.fragLoaded.first', { sinceFragLoadingMs: sinceFrag });
         if (sinceFrag > 0 && !this.firstFragLoadedRecorded) { this.firstFragLoadedRecorded = true; recordHlsFirstFrag(this.currentUrl, sinceFrag); }
       }
-    });
-    // ★ 新增：分片 append 到 MSE 后检查 currentTime 是否落在 buffer 外，主动 nudge
-    hls.on(Hls.Events.FRAG_BUFFERED, (_evt: unknown, data: any) => {
-      if (this.destroyed || this.currentKind !== 'hls' || this.currentMode !== 'live') return;
-      const v = this.video;
-      try {
-        const b = v.buffered;
-        if (b.length === 0) return;
-        const start = b.start(0);
-        const end = b.end(b.length - 1);
-        if (v.currentTime < start - 0.5 || v.currentTime > end) {
-          // currentTime 落在 buffer 之外：拉到 buffer 内合适位置
-          const target = Math.min(end - 0.5, Math.max(start + 0.5, end - 3));
-          const from = v.currentTime;
-          if (Math.abs(target - from) > 0.5) {
-            v.currentTime = target;
-            this.hlsNudgeCount += 1;
-            tsDiag('hls.fragBuffered.nudge', {
-              from: +from.toFixed(2), to: +target.toFixed(2),
-              bufStart: +start.toFixed(2), bufEnd: +end.toFixed(2),
-              nudgeCount: this.hlsNudgeCount,
-              frag: data?.frag?.snapshot?.level != null ? { sn: data.frag.sn, cc: data.frag.cc, url: data.frag.url ? redactUrl(data.frag.url) : undefined } : undefined,
-            });
-          }
-        }
-      } catch { /* ignore */ }
+      if (this.fragParsingErrors > 0) { tsDiag('hls.fragParsingError.recovered', { totalLoaded: this.fragLoadedCount }); this.fragParsingErrors = 0; }
     });
     hls.on(Hls.Events.ERROR, (_evt: unknown, data: any) => {
       const details = String(data?.details || '');
@@ -774,7 +720,7 @@ class LiveEngine {
         return;
       }
 
-      const BENIGN = new Set(['bufferStalledError', 'bufferSeekOverHole', 'bufferNudgeOnStall', 'bufferAppendNoProgress']);
+      const BENIGN = new Set(['bufferStalledError', 'bufferSeekOverHole', 'bufferNudgeOnStall', 'bufferAppendNoProgress', 'bufferFullError']);
       if (!data?.fatal && BENIGN.has(details)) {
         const now = Date.now();
         if (now - this.lastBenignDiagAt > 30000) { this.lastBenignDiagAt = now; tsDiag('hls.error.benign', { details, reason: data?.reason }); }
@@ -805,11 +751,9 @@ class LiveEngine {
     });
     this.startDiagnostics();
     this.startHlsWatchdog();
-    this.startLiveEdgeChaser();
   }
 
   private destroyHls() {
-    this.stopLiveEdgeChaser();
     if (this.hls) { try { this.hls.destroy(); } catch { /* ignore */ } this.hls = null; }
   }
 
@@ -859,12 +803,12 @@ class LiveEngine {
           return;
         } else edgeWaitSeconds = 0;
         if (this.stuckSeconds === 10) tsDiag('hls.watchdog.suspect10s', { readyState: v.readyState, currentTime: +v.currentTime.toFixed(2), buffered: bufferSnapshot(v) });
-        if (this.stuckSeconds >= HLS_MIDSTREAM_STUCK_SECONDS) { tsDiag('hls.watchdog.stuck35s', { readyState: v.readyState, currentTime: +v.currentTime.toFixed(2), buffered: bufferSnapshot(v) }); this.stuckSeconds = 0; this.switchToNextPreset('stuck35s'); }
+        if (this.stuckSeconds >= HLS_MIDSTREAM_STUCK_SECONDS) { tsDiag('hls.watchdog.stuckMidstream', { readyState: v.readyState, currentTime: +v.currentTime.toFixed(2), buffered: bufferSnapshot(v), threshold: HLS_MIDSTREAM_STUCK_SECONDS }); this.stuckSeconds = 0; this.switchToNextPreset('stuckMidstream'); }
       } else { this.stuckSeconds = 0; edgeWaitSeconds = 0; this.lastWatchdogTime = v.currentTime; }
     }, 1000);
   }
 
-  // ---------- MPEGTS / FLV / 短 MP4（原样）----------
+  // ---------- MPEGTS / FLV / 短 MP4（原样保留）----------
   private async playMpegts(type: 'flv' | 'mpegts' | 'mp4', sourceUrl: string, mode: PlaybackMode) {
     this.destroyMpegts();
     this.firstCanPlaySeen = false; this.lastDecodedFrames = 0; this.lastSpeed = 0;
@@ -1084,10 +1028,8 @@ class LiveEngine {
     this.hlsManifestAt = 0; this.fragLoadingFirstAt = 0; this.firstFragLoadedRecorded = false;
     this.lastGoodFragAt = 0; this.currentPreset = null; this.playStartedAt = 0;
     this.stallCountSinceStart = 0; this.fluencyChecked = false;
-    this.lastChaserEnd = 0; this.chaserStallCount = 0;
     this.mediaRecoverAttempts = 0; this.lastMediaRecoverAt = 0;
     this.badFragCounts.clear();
-    this.hlsNudgeCount = 0;
     if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
   }
   destroy(): void {
