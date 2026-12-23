@@ -1,13 +1,7 @@
 // src/renderer/pages/LivePage.tsx
-// ★ 2026-12-23 m3u8 流畅修复版 v3
-// 保留：TS/FLV/mpegts 全部逻辑、HEVC 检测、断线重连、诊断日志、EPG、订阅、切频道/切线路
-// 只修 m3u8：
-//   - 完全使用 hls.js 默认 live 策略（不覆盖 liveSyncDurationCount / liveMaxLatencyDurationCount
-//     / startPosition / liveDurationInfinity），根因是服务端 targetDuration=6 与实际 5s 不符，
-//     任何基于 targetDuration 的 sync 计算都会偏移，导致 hls.js 主动 seek 到 buffer 外
-//   - 去掉主动 nudge 和 edgeChaser（与 hls.js 内部 seek 冲突）
-//   - 缩短 watchdog 阈值，卡住时更快触发 scheduleRetry
-//   - probe 延后 5s 避免首片并发限流
+// ★ 2026-12-23 m3u8 流畅修复版 v4
+// 关键修复：修正 manifest 的 targetduration（服务端写 6，实际分片 5），
+//   hls.js 内部所有 live 位置/时长计算都用 targetDuration，误差会导致主动 seek 到 buffer 外
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -418,7 +412,6 @@ const HEVC_MIDSTREAM_STUCK_SECONDS = 11;
 const RETRY_INTERVAL_MS = 2000;
 const SLOW_SPEED_THRESHOLD = 150;
 const SLOW_SPEED_DURATION = 8;
-// m3u8 watchdog 阈值（缩短，从 60/35 改为 30/15，卡住更快恢复）
 const HLS_FIRST_FRAME_GRACE_SECONDS = 30;
 const HLS_APPEND_STUCK_SECONDS = 25;
 const HLS_NO_METADATA_SECONDS = 40;
@@ -458,6 +451,8 @@ class LiveEngine {
   private mediaRecoverAttempts = 0; private lastMediaRecoverAt = 0;
   private badFragCounts = new Map<string, number>();
   private boundVideoListeners: Array<[string, EventListener]> = [];
+  private targetDurationFixed = 0;
+  private lastLevelUpdatedAt = 0;
 
   constructor(video: HTMLVideoElement, cb: EngineCallbacks) {
     this.video = video; this.cb = cb; this.bindVideoEvents();
@@ -489,7 +484,6 @@ class LiveEngine {
     this.currentPreset = HLS_PRESETS.normal;
     tsDiag('m3u8.preset.default', { key: presetKey(url), preset: 'normal', reason: 'forced-normal' });
     this.playHls(url);
-    // 延后 5 秒再跑 probe，避免与服务端首片并发限流
     if (this.probeDelayTimer != null) { window.clearTimeout(this.probeDelayTimer); this.probeDelayTimer = null; }
     this.probeDelayTimer = window.setTimeout(() => {
       this.probeDelayTimer = null;
@@ -552,7 +546,6 @@ class LiveEngine {
     try {
       const b = v.buffered;
       if (b.length) {
-        // 找包含 currentTime 或最接近的 range 来算 ahead
         let ahead = -1;
         for (let i = 0; i < b.length; i++) {
           if (v.currentTime >= b.start(i) - 0.5 && v.currentTime <= b.end(i) + 0.5) {
@@ -624,7 +617,7 @@ class LiveEngine {
     }, SHORT_MP4_RETRY_MS);
   }
 
-  // ---------- HLS（关键：使用 hls.js 默认 live 策略，不做任何 live 相关覆盖）----------
+  // ---------- HLS ----------
   private playHls(sourceUrl: string) {
     this.destroyHls();
     if (!Hls.isSupported()) { tsDiag('hls.unsupported'); this.playNative(sourceUrl); return; }
@@ -632,6 +625,8 @@ class LiveEngine {
     this.mediaRecoverAttempts = 0;
     this.lastMediaRecoverAt = 0;
     this.badFragCounts.clear();
+    this.targetDurationFixed = 0;
+    this.lastLevelUpdatedAt = 0;
 
     const targetPlayUrl = this.lastProbeResult?.resolvedUrl || sourceUrl;
 
@@ -640,21 +635,15 @@ class LiveEngine {
       mode: this.currentMode,
       preset: preset.name,
       presetDesc: preset.description,
-      note: 'default-live-policy',
+      note: 'v4-targetduration-fix',
     });
 
-    // ★ 关键修复：完全使用 hls.js 默认 live 策略
-    //   - 不设 liveSyncDurationCount（默认 3）
-    //   - 不设 liveMaxLatencyDurationCount（默认 Infinity，永不主动追 live edge）
-    //   - 不设 startPosition（默认 -1）
-    //   - 不设 liveDurationInfinity（默认 false，MSE 用真实 duration）
-    //   - 不设 maxLiveSyncPlaybackRate（默认 1.5，但只在超 maxLatency 时触发）
-    //   根因：服务端 targetDuration=6 与实际 5s 不符，任何基于 targetDuration 的
-    //   sync 位置计算都会偏移，导致 hls.js 主动 seek 到 buffer 外，触发"卡-恢复-卡"循环
+    // 关键：使用 hls.js 默认 live 策略 + 后续在 LEVEL_LOADED 修正 targetduration
     const hls = new Hls({
       enableWorker: true,
       lowLatencyMode: false,
       useNativeHLS: false,
+      liveDurationInfinity: true,
       backBufferLength: 60,
       maxBufferLength: 60,
       maxMaxBufferLength: 120,
@@ -682,6 +671,55 @@ class LiveEngine {
       if (this.destroyed) return;
       this.safePlay();
     });
+
+    // ★★★ 关键修复：修正 targetduration ★★★
+    // 服务端 m3u8 写 #EXT-X-TARGETDURATION:6，但实际分片 5s
+    // hls.js 内部所有 live 位置计算（liveSyncPosition、duration、edge）都用 targetDuration
+    // 6 vs 5 的偏差会导致 hls.js 认为 live edge 比实际远 1~5 秒，触发 seek 到 buffer 外
+    hls.on(Hls.Events.LEVEL_LOADED, (_evt: unknown, data: any) => {
+      const details = data?.details;
+      if (!details?.live || !Array.isArray(details.fragments) || details.fragments.length === 0) return;
+      const durations = details.fragments.map((f: any) => Number(f?.duration)).filter((d: number) => Number.isFinite(d) && d > 0);
+      if (durations.length === 0) return;
+      const avg = durations.reduce((s: number, d: number) => s + d, 0) / durations.length;
+      const max = Math.max(...durations);
+      // targetduration 不能小于 max fragment duration（hls.js 有校验）
+      const trueTarget = Math.max(Math.ceil(max), Math.round(avg));
+      if (details.targetduration && Math.abs(trueTarget - details.targetduration) >= 1) {
+        tsDiag('hls.targetduration.fix', {
+          was: details.targetduration, now: trueTarget,
+          avg: +avg.toFixed(2), max: +max.toFixed(2),
+          segCount: durations.length,
+          first5: durations.slice(0, 5),
+        });
+        details.targetduration = trueTarget;
+        this.targetDurationFixed = trueTarget;
+      }
+    });
+
+    // 诊断：观察 hls.js 内部 live 状态
+    hls.on(Hls.Events.LEVEL_UPDATED, (_evt: unknown, data: any) => {
+      const details = data?.details;
+      if (!details?.live) return;
+      const now = Date.now();
+      if (now - this.lastLevelUpdatedAt < 3000) return; // 限流 3s 打一次
+      this.lastLevelUpdatedAt = now;
+      const v = this.video;
+      const b = v.buffered;
+      tsDiag('hls.levelUpdated', {
+        duration: details.totalduration,
+        targetduration: details.targetduration,
+        edge: details.edge != null ? +details.edge.toFixed(2) : null,
+        start: details.start != null ? +details.start.toFixed(2) : null,
+        startSN: details.startSN,
+        endSN: details.endSN,
+        live: details.live,
+        currentTime: +v.currentTime.toFixed(2),
+        buffered: bufferSnapshot(v),
+        liveSyncPosition: (this.hls as any)?.liveSyncPosition != null ? +((this.hls as any).liveSyncPosition).toFixed(2) : null,
+      });
+    });
+
     hls.on(Hls.Events.FRAG_LOADING, () => {
       this.fragLoadingStarted += 1;
       if (this.fragLoadingStarted === 1) {
@@ -1030,6 +1068,8 @@ class LiveEngine {
     this.stallCountSinceStart = 0; this.fluencyChecked = false;
     this.mediaRecoverAttempts = 0; this.lastMediaRecoverAt = 0;
     this.badFragCounts.clear();
+    this.targetDurationFixed = 0;
+    this.lastLevelUpdatedAt = 0;
     if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
   }
   destroy(): void {
