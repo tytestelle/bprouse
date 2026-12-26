@@ -1,8 +1,9 @@
 // src/renderer/pages/LivePage.tsx
-// ★ 2026-12-23 m3u8 流畅修复版 v5
-// 关键修复：liveMaxLatencyDuration: Infinity + maxLiveSyncPlaybackRate: 1
-//   禁止 hls.js 的 latency chasing（当 currentTime 落后 live edge 时强制 seek 到 buffer 外）
-//   服务端分片加载 8~15 秒 > 片长 5 秒，播放器消费跟不上 edge 增长，必触发 seek
+// ★ 2026-12-26 m3u8 流畅修复版 v6（TS/FLV/短 MP4 部分未改动）
+// 思路：用延迟换流畅。落后直播边缘约 40 秒起播、先攒够约 24 秒 buffer 再出画；
+//   中途 buffer 耗尽时暂停攒够 15 秒再续播，绝不因卡顿销毁播放器清掉已有 buffer。
+//   另外：probe 延后到 buffer 健康后才跑，不再和 hls.js 抢带宽；
+//   分片首字节超时放宽到 30 秒，慢分片不再下到一半被超时重试从头再下。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -413,17 +414,16 @@ const HEVC_MIDSTREAM_STUCK_SECONDS = 11;
 const RETRY_INTERVAL_MS = 2000;
 const SLOW_SPEED_THRESHOLD = 150;
 const SLOW_SPEED_DURATION = 8;
-const HLS_FIRST_FRAME_GRACE_SECONDS = 30;
 const HLS_APPEND_STUCK_SECONDS = 25;
-const HLS_NO_METADATA_SECONDS = 40;
-const HLS_MIDSTREAM_STUCK_SECONDS = 15;
 const HLS_RETRY_INTERVAL_MS = 5000;
-const HLS_EDGE_WAIT_SECONDS = 8;
-const HLS_NO_FRAG_START_SECONDS = 20;
 const HLS_FRAG_PARSE_ERR_WINDOW_MS = 25000;
 const FLUENT_WINDOW_MS = 12000;
 const FLUENCY_CHECK_INTERVAL_MS = 10000;
-const REPROBE_STUCK_TRIGGER = 12;
+// ★ v6 预缓冲：起播前攒够的秒数 / 中途断流后重新攒够的秒数
+const HLS_PREBUFFER_SECONDS = 24;
+const HLS_REBUFFER_SECONDS = 15;
+// ★ v6：连续这么久没有新分片下载完成，才判定线路已死、允许重连
+const HLS_NO_FRAG_PROGRESS_MS = 45000;
 const SHORT_MP4_RETRY_MS = 300;
 const SHORT_MP4_NEAR_END_SECONDS = 2.0;
 const SHORT_MP4_SUSPEND_GRACE_MS = 800;
@@ -453,6 +453,12 @@ class LiveEngine {
   private badFragCounts = new Map<string, number>();
   private boundVideoListeners: Array<[string, EventListener]> = [];
   private lastLevelUpdatedAt = 0;
+  // ★ v6 预缓冲状态
+  private hlsPrebuffering = false;
+  private hlsRebuffering = false;
+  private hlsPrebufferStartedAt = 0;
+  private hlsUserPaused = false;
+  private hlsInternalPause = false;
 
   constructor(video: HTMLVideoElement, cb: EngineCallbacks) {
     this.video = video; this.cb = cb; this.bindVideoEvents();
@@ -484,12 +490,55 @@ class LiveEngine {
     this.currentPreset = HLS_PRESETS.normal;
     tsDiag('m3u8.preset.default', { key: presetKey(url), preset: 'normal', reason: 'forced-normal' });
     this.playHls(url);
+    // ★ v6：probe 会完整下载一个分片，起播阶段跑会和 hls.js 抢带宽/连接。
+    //   延后到播放稳定、buffer 充足（>=40s）后才跑，纯诊断，不影响播放。
     if (this.probeDelayTimer != null) { window.clearTimeout(this.probeDelayTimer); this.probeDelayTimer = null; }
     this.probeDelayTimer = window.setTimeout(() => {
       this.probeDelayTimer = null;
-      if (this.destroyed || this.currentUrl !== url) return;
+      if (this.destroyed || this.currentUrl !== url || this.currentKind !== 'hls') return;
+      if (this.hlsPrebuffering || this.bufferedAhead() < 40) {
+        tsDiag('m3u8.probe.skip', { reason: 'buffer-not-healthy', ahead: +this.bufferedAhead().toFixed(1) });
+        return;
+      }
       this.spawnProbe(url);
-    }, 5000);
+    }, 60000);
+  }
+
+  // ★ v6：播放头前方已缓冲的秒数（起播时播放头还没落到 buffer 内，按整段长度算）
+  private bufferedAhead(): number {
+    const v = this.video;
+    try {
+      const b = v.buffered;
+      for (let i = 0; i < b.length; i++) {
+        if (v.currentTime < b.start(i) - 0.5) return Math.max(0, b.end(i) - b.start(i));
+        if (v.currentTime <= b.end(i) + 0.5) return Math.max(0, b.end(i) - v.currentTime);
+      }
+    } catch { /* ignore */ }
+    return 0;
+  }
+
+  // ★ v6：预缓冲攒够了才出画；长时间没新分片才允许重连
+  private maybeStartHlsPlayback(): void {
+    if (this.destroyed || this.currentKind !== 'hls' || !this.hlsPrebuffering) return;
+    if (this.hlsUserPaused) return;
+    const ahead = this.bufferedAhead();
+    const elapsed = Date.now() - this.hlsPrebufferStartedAt;
+    const target = this.hlsRebuffering ? HLS_REBUFFER_SECONDS : HLS_PREBUFFER_SECONDS;
+    if (ahead >= target || (ahead >= 10 && elapsed > 25000) || (ahead >= 5 && elapsed > 40000)) {
+      this.hlsPrebuffering = false;
+      this.hlsRebuffering = false;
+      tsDiag('hls.prebuffer.done', { ahead: +ahead.toFixed(1), target, elapsedMs: elapsed });
+      this.safePlay();
+      return;
+    }
+    if (ahead < target && Date.now() - this.lastGoodFragAt > HLS_NO_FRAG_PROGRESS_MS) {
+      tsDiag('hls.prebuffer.noFragProgress', { ahead: +ahead.toFixed(1), elapsedMs: elapsed, fragLoadedCount: this.fragLoadedCount });
+      this.hlsPrebufferStartedAt = Date.now();
+      this.lastGoodFragAt = Date.now();
+      recordHlsFailure(this.currentUrl);
+      this.cb.onVideoError('该线路无响应，尝试重连…');
+      this.scheduleRetry();
+    }
   }
 
   private spawnProbe(url: string): void {
@@ -586,9 +635,12 @@ class LiveEngine {
         this.fluentTimer = window.setTimeout(() => check(round + 1), FLUENCY_CHECK_INTERVAL_MS); return;
       }
       if (round >= 2 || result.score < 35) {
-        tsDiag('m3u8.fluency.notFluent', { key: presetKey(url), preset: presetName, ...result });
+        // ★ v6：只记录，不重连。重建播放器会清掉已攒的 buffer，只会更卡；
+        //   卡顿由预缓冲/再缓冲逻辑处理。
+        tsDiag('m3u8.fluency.notFluent', { key: presetKey(url), preset: presetName, ...result, note: 'no-restart' });
         markPresetFailure(url, presetName!);
-        this.switchToNextPreset(`notFluent:${result.reasons.join(',')}`); return;
+        this.fluencyChecked = true;
+        return;
       }
       this.fluentTimer = window.setTimeout(() => check(round + 1), FLUENCY_CHECK_INTERVAL_MS);
     };
@@ -617,7 +669,7 @@ class LiveEngine {
     }, SHORT_MP4_RETRY_MS);
   }
 
-  // ---------- HLS（v5：禁用 latency chasing）----------
+  // ---------- HLS（v6：落后边缘 + 预缓冲，用延迟换流畅）----------
   private playHls(sourceUrl: string) {
     this.destroyHls();
     if (!Hls.isSupported()) { tsDiag('hls.unsupported'); this.playNative(sourceUrl); return; }
@@ -626,6 +678,17 @@ class LiveEngine {
     this.lastMediaRecoverAt = 0;
     this.badFragCounts.clear();
     this.lastLevelUpdatedAt = 0;
+    // ★ v6：TS watchdog 可能把倍速改成 0.9/1.15，切到 m3u8 必须复位，
+    //   否则以 1.15 倍消费 buffer 必然卡顿。
+    try { this.video.playbackRate = 1; } catch { /* ignore */ }
+    this.hlsPrebuffering = true;
+    this.hlsRebuffering = false;
+    this.hlsUserPaused = false;
+    this.hlsPrebufferStartedAt = Date.now();
+    this.lastGoodFragAt = Date.now();
+    this.hlsInternalPause = true;
+    try { this.video.pause(); } catch { /* ignore */ }
+    this.cb.onVideoError('正在缓冲…');
 
     const targetPlayUrl = this.lastProbeResult?.resolvedUrl || sourceUrl;
 
@@ -634,50 +697,85 @@ class LiveEngine {
       mode: this.currentMode,
       preset: preset.name,
       presetDesc: preset.description,
-      note: 'v5-disable-latency-chase',
-      liveMaxLatencyDuration: 'Infinity',
+      note: 'v6-behind-edge-prebuffer',
+      liveSyncDuration: 40,
+      liveMaxLatencyDuration: 240,
       maxLiveSyncPlaybackRate: 1,
     });
 
-    // ★★★ 核心修复 ★★★
-    //   liveMaxLatencyDuration: Infinity → 永不主动 seek 到 liveSyncPosition（buffer 外）
-    //   maxLiveSyncPlaybackRate: 1       → 不做加速追赶（避免加剧 waiting）
-    //   根因：服务端分片加载 8~15s > 片长 5s，播放器消费跟不上 edge 增长，
-    //   默认 liveMaxLatencyDuration = 4×6=24s 时必然触发 seek 到 edge-18s（buffer 外）
+    // ★★★ v6 核心 ★★★
+    //   liveSyncDuration: 40        → 落后直播边缘 40s 起播（默认只有 3 个分片）
+    //   liveMaxLatencyDuration: 240 → 落后再多也不 seek 追赶（必须与上面成对出现）
+    //   maxLiveSyncPlaybackRate: 1  → 不加速追赶
+    //   预缓冲攒够 24s 才出画（见 maybeStartHlsPlayback），
+    //   分片下载 8~15s 的抖动被这 24s+40s 的存量吸收掉。
     const hls = new Hls({
       enableWorker: true,
       lowLatencyMode: false,
+      progressive: false,
       useNativeHLS: false,
       liveDurationInfinity: true,
-      liveMaxLatencyDuration: Infinity,   // ★ 禁止 latency chasing
-      maxLiveSyncPlaybackRate: 1,          // ★ 禁止加速追赶
-      backBufferLength: 60,
-      maxBufferLength: 60,
-      maxMaxBufferLength: 120,
-      maxBufferHole: 1.0,
-      nudgeMaxRetry: 24,
-      nudgeOffset: 0.25,
-      fragLoadingMaxRetry: 6,
-      fragLoadingRetryDelay: 1000,
-      fragLoadingTimeOut: 20000,
-      manifestLoadingTimeOut: 15000,
-      manifestLoadingMaxRetry: 4,
-      manifestLoadingRetryDelay: 1000,
-      levelLoadingTimeOut: 15000,
-      levelLoadingMaxRetry: 4,
-      appendErrorMaxRetry: 12,
+      startFragPrefetch: true,
+      liveSyncDuration: 40,
+      liveMaxLatencyDuration: 240,
+      maxLiveSyncPlaybackRate: 1,
+      // ★ 真正能攒下 90s：maxBufferSize 默认只有 60MB，高码率先撞字节上限；
+      //   backBufferLength 原来 60s 白占 MSE 配额，直播不需要回看这么久。
+      maxBufferLength: 90,
+      maxMaxBufferLength: 180,
+      maxBufferSize: 300 * 1000 * 1000,
+      backBufferLength: 10,
+      maxBufferHole: 0.5,
+      nudgeOffset: 0.1,
+      nudgeMaxRetry: 5, // 原来 24×0.25 能把播放头推过 6 秒的洞
+      appendErrorMaxRetry: 5,
+      // ★ 多码率：从最低档起播、不下载测速分片、升档保守，避免跳档卡顿
+      startLevel: 0,
+      testBandwidth: false,
+      abrBandWidthFactor: 0.7,
+      abrBandWidthUpFactor: 0.5,
+      capLevelOnFPSDrop: true,
+      // ★ 慢源：首字节给 30s、整片给 60s（默认首字节超时 10s，
+      //   慢分片会被超时重试、从头再下，永远下不完）
+      fragLoadPolicy: {
+        default: {
+          maxTimeToFirstByteMs: 30000,
+          maxLoadTimeMs: 60000,
+          timeoutRetry: { maxNumRetry: 2, retryDelayMs: 0, maxRetryDelayMs: 0 },
+          errorRetry: { maxNumRetry: 4, retryDelayMs: 1000, maxRetryDelayMs: 8000 },
+        },
+      },
+      playlistLoadPolicy: {
+        default: {
+          maxTimeToFirstByteMs: 20000,
+          maxLoadTimeMs: 30000,
+          timeoutRetry: { maxNumRetry: 2, retryDelayMs: 0, maxRetryDelayMs: 0 },
+          errorRetry: { maxNumRetry: 4, retryDelayMs: 1000, maxRetryDelayMs: 8000 },
+        },
+      },
       xhrSetup: (xhr: XMLHttpRequest) => { xhr.withCredentials = false; },
     });
     this.hls = hls;
-    hls.loadSource(targetPlayUrl);
     hls.attachMedia(this.video);
+    hls.loadSource(targetPlayUrl);
 
-    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+    hls.on(Hls.Events.MANIFEST_PARSED, (_evt: unknown, data: any) => {
       tsDiag('hls.manifestParsed', { preset: preset.name });
       this.hlsManifestAt = Date.now();
       if (this.destroyed) return;
-      this.safePlay();
+      // ★ 多码率封顶 4Mbps（流畅优先；想保画质可调到 6000000）。单码率源无影响。
+      const levels: any[] = data?.levels ?? (hls as any).levels ?? [];
+      if (levels.length > 1) {
+        let cap = -1;
+        levels.forEach((l: any, i: number) => {
+          if (l.bitrate <= 4000000 && (cap < 0 || l.bitrate > levels[cap].bitrate)) cap = i;
+        });
+        (hls as any).autoLevelCapping = cap >= 0 ? cap : 0;
+        tsDiag('hls.levelCap', { levels: levels.map((l: any) => l.bitrate), cap });
+      }
+      // ★ 不在这里 play：等预缓冲攒够（FRAG_BUFFERED / watchdog 触发）
     });
+    hls.on(Hls.Events.FRAG_BUFFERED, () => this.maybeStartHlsPlayback());
 
     // 诊断：观察 hls.js 内部 live 状态（限流 5s）
     hls.on(Hls.Events.LEVEL_UPDATED, (_evt: unknown, data: any) => {
@@ -707,8 +805,18 @@ class LiveEngine {
         tsDiag('hls.fragLoading.first', { sinceManifestMs: this.hlsManifestAt ? Date.now() - this.hlsManifestAt : -1, sinceRestartMs: this.lastRetryAt ? Date.now() - this.lastRetryAt : -1 });
       }
     });
-    hls.on(Hls.Events.FRAG_LOADED, () => {
+    hls.on(Hls.Events.FRAG_LOADED, (_evt: unknown, data: any) => {
       this.fragLoadedCount += 1; this.lastGoodFragAt = Date.now();
+      // ★ v6 诊断：loadMs 长期 > fragDur*1000 且 ahead 一路下降 = 源带宽低于码率，
+      //   任何配置都救不了，只能降档/换线路；ttfbMs 占大头则是首字节慢。
+      const stats = data?.stats;
+      tsDiag('hls.frag', {
+        fragDur: data?.frag?.duration,
+        ttfbMs: stats?.loading ? Math.round(stats.loading.first - stats.loading.start) : -1,
+        loadMs: stats?.loading ? Math.round(stats.loading.end - stats.loading.start) : -1,
+        ahead: +this.bufferedAhead().toFixed(1),
+        bwEstimate: Math.round((this.hls as any)?.bandwidthEstimate ?? 0),
+      });
       if (this.fragLoadedCount === 1) {
         const sinceFrag = this.fragLoadingFirstAt ? Date.now() - this.fragLoadingFirstAt : 0;
         tsDiag('hls.fragLoaded.first', { sinceFragLoadingMs: sinceFrag });
@@ -733,7 +841,7 @@ class LiveEngine {
         const anchor = this.lastGoodFragAt || this.fragLoadingFirstAt || Date.now();
         if (this.fragParsingErrors >= preset.fragParsingErrorLimit && Date.now() - anchor > HLS_FRAG_PARSE_ERR_WINDOW_MS && !this.destroyed) {
           recordHlsFailure(this.currentUrl); this.cb.onVideoError('该线路分片异常，尝试重连…');
-          this.switchToNextPreset('noMediaPersistent'); this.scheduleRetry();
+          this.switchToNextPreset('noMediaPersistent');
         }
         return;
       }
@@ -749,8 +857,9 @@ class LiveEngine {
       if (this.destroyed || !data?.fatal) return;
 
       if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+        // ★ v6：只让 hls.js 自己恢复加载，不同时 scheduleRetry 重建播放器清 buffer；
+        //   真断了由 watchdog 的“45s 无新分片”判断兜底重连。
         try { hls.startLoad(); } catch { /* ignore */ }
-        this.scheduleRetry();
       } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
         const now = Date.now();
         if (now - this.lastMediaRecoverAt > 10_000) this.mediaRecoverAttempts = 0;
@@ -772,57 +881,62 @@ class LiveEngine {
   }
 
   private destroyHls() {
+    this.hlsPrebuffering = false;
+    this.hlsRebuffering = false;
+    this.hlsUserPaused = false;
     if (this.hls) { try { this.hls.destroy(); } catch { /* ignore */ } this.hls = null; }
   }
 
   private startHlsWatchdog() {
     if (this.watchdogTimer != null) { window.clearInterval(this.watchdogTimer); this.watchdogTimer = null; }
-    const v = this.video; const preset = this.currentPreset; const firstFragTimeoutMs = preset?.firstFragTimeoutMs ?? 25000;
+    const v = this.video;
     this.lastWatchdogTime = v.currentTime; this.stuckSeconds = 0; this.firstCanPlaySeen = false; this.hlsHasPlayedOnce = false;
-    let firstFrameStartAt = Date.now(); let stuckNotified = false; let edgeWaitSeconds = 0;
+    const startedAt = Date.now(); let slowNotified = false;
     this.watchdogTimer = window.setInterval(() => {
       if (this.destroyed) return; if (this.currentMode !== 'live') return;
-      if (v.currentTime > 0.1) this.hlsHasPlayedOnce = true;
-      if (!this.hlsHasPlayedOnce) {
-        const elapsed = (Date.now() - firstFrameStartAt) / 1000;
-        const buf = v.buffered; const hasBuffer = buf.length > 0 && buf.end(buf.length - 1) > buf.start(buf.length - 1);
-        const anchorAt = this.fragLoadingFirstAt || firstFrameStartAt; const sinceFragStart = (Date.now() - anchorAt) / 1000;
-        if (sinceFragStart * 1000 >= firstFragTimeoutMs && v.readyState <= 1 && !hasBuffer && this.fragLoadedCount === 0) {
-          tsDiag('hls.watchdog.firstFragTimeout', { sinceFragStart: Math.round(sinceFragStart), firstFragTimeoutMs, preset: preset?.name, fragLoadingStarted: this.fragLoadingStarted, fragLoadedCount: this.fragLoadedCount, readyState: v.readyState, buffered: bufferSnapshot(v) });
-          recordHlsFailure(this.currentUrl); this.cb.onVideoError('首片加载超时，尝试重连…');
-          this.switchToNextPreset('firstFragTimeout'); firstFrameStartAt = Date.now(); this.fragLoadingFirstAt = 0; stuckNotified = false; return;
+      if (v.currentTime > 0.1 && !v.paused) this.hlsHasPlayedOnce = true;
+
+      // ★ v6：预缓冲/再缓冲期间只等 buffer 攒够，绝不因“画面不动”重连
+      if (this.hlsPrebuffering) {
+        this.maybeStartHlsPlayback();
+        const elapsed = (Date.now() - startedAt) / 1000;
+        if (!slowNotified && elapsed >= HLS_APPEND_STUCK_SECONDS && this.fragLoadedCount === 0) {
+          slowNotified = true;
+          tsDiag('hls.watchdog.slowStart', { elapsed: Math.round(elapsed), readyState: v.readyState, buffered: bufferSnapshot(v) });
+          this.cb.onVideoError('该线路加载缓慢，正在缓冲…');
         }
-        const sinceManifest = this.hlsManifestAt ? (Date.now() - this.hlsManifestAt) / 1000 : 0;
-        if (sinceManifest >= HLS_NO_FRAG_START_SECONDS && v.readyState === 0 && !hasBuffer && this.fragLoadingStarted === 0) {
-          tsDiag('hls.watchdog.noFragStart', { sinceManifest: Math.round(sinceManifest), fragLoadingStarted: this.fragLoadingStarted, fragLoadedCount: this.fragLoadedCount, readyState: v.readyState, buffered: bufferSnapshot(v) });
-          recordHlsFailure(this.currentUrl); this.cb.onVideoError('该线路无响应，尝试重连…');
-          this.switchToNextPreset('noFragStart'); firstFrameStartAt = Date.now(); stuckNotified = false; return;
-        }
-        if (elapsed >= HLS_APPEND_STUCK_SECONDS && v.readyState >= 1 && !hasBuffer && !stuckNotified) { stuckNotified = true; tsDiag('hls.watchdog.appendStuck', { elapsed: Math.round(elapsed), readyState: v.readyState, currentTime: +v.currentTime.toFixed(2), buffered: bufferSnapshot(v) }); this.cb.onVideoError('该线路加载缓慢，请稍候或切换其他线路'); }
-        if (elapsed >= HLS_NO_METADATA_SECONDS && v.readyState === 0 && !stuckNotified) { stuckNotified = true; tsDiag('hls.watchdog.noMetadata', { elapsed: Math.round(elapsed) }); this.cb.onVideoError('该线路无法加载，建议切换其他线路'); }
-        if (elapsed >= HLS_FIRST_FRAME_GRACE_SECONDS) {
-          tsDiag('hls.watchdog.firstFrameTimeout', { elapsed: Math.round(elapsed), readyState: v.readyState, currentTime: +v.currentTime.toFixed(2), buffered: bufferSnapshot(v) });
-          recordHlsFailure(this.currentUrl); this.switchToNextPreset('firstFrameTimeout');
-          firstFrameStartAt = Date.now(); stuckNotified = false;
-        }
+        this.lastWatchdogTime = v.currentTime;
         return;
       }
-      if (v.paused) { this.stuckSeconds = 0; edgeWaitSeconds = 0; this.lastWatchdogTime = v.currentTime; return; }
-      let atEdge = false;
-      try { const b = v.buffered; if (b.length) { const end = b.end(b.length - 1); atEdge = (end - v.currentTime) < 0.8; } } catch { /* ignore */ }
-      if (Math.abs(v.currentTime - this.lastWatchdogTime) < 0.1) {
-        this.stuckSeconds += 1;
-        if (!atEdge) this.stallCountSinceStart += 1;
-        if (!atEdge && this.stuckSeconds === 1) this.recordUnderrun('watchdog-stuck-start');
-        if (!atEdge && this.stuckSeconds === REPROBE_STUCK_TRIGGER) this.switchToNextPreset(`stuck×${this.stuckSeconds}s`);
-        if (atEdge) {
-          edgeWaitSeconds += 1;
-          if (edgeWaitSeconds >= HLS_EDGE_WAIT_SECONDS) { tsDiag('hls.watchdog.edgeStuck', { currentTime: +v.currentTime.toFixed(2), edgeWaitSeconds, buffered: bufferSnapshot(v) }); edgeWaitSeconds = 0; this.stuckSeconds = 0; this.scheduleRetry(); }
-          return;
-        } else edgeWaitSeconds = 0;
-        if (this.stuckSeconds === 10) tsDiag('hls.watchdog.suspect10s', { readyState: v.readyState, currentTime: +v.currentTime.toFixed(2), buffered: bufferSnapshot(v) });
-        if (this.stuckSeconds >= HLS_MIDSTREAM_STUCK_SECONDS) { tsDiag('hls.watchdog.stuckMidstream', { readyState: v.readyState, currentTime: +v.currentTime.toFixed(2), buffered: bufferSnapshot(v), threshold: HLS_MIDSTREAM_STUCK_SECONDS }); this.stuckSeconds = 0; this.switchToNextPreset('stuckMidstream'); }
-      } else { this.stuckSeconds = 0; edgeWaitSeconds = 0; this.lastWatchdogTime = v.currentTime; }
+
+      const ahead = this.bufferedAhead();
+      if (Math.abs(v.currentTime - this.lastWatchdogTime) >= 0.1) {
+        this.stuckSeconds = 0;
+        this.lastWatchdogTime = v.currentTime;
+        return;
+      }
+      if (v.paused) { this.stuckSeconds = 0; this.lastWatchdogTime = v.currentTime; return; }
+      this.stuckSeconds += 1;
+      if (this.stuckSeconds === 1) { this.stallCountSinceStart += 1; this.recordUnderrun('watchdog-stuck-start'); }
+
+      if (ahead < 1.5 && this.stuckSeconds >= 2) {
+        // ★ v6：buffer 耗尽 → 暂停攒够 15s 再续播，而不是销毁重来回到直播边缘
+        tsDiag('hls.rebuffer.enter', { ahead: +ahead.toFixed(2), currentTime: +v.currentTime.toFixed(2), buffered: bufferSnapshot(v) });
+        this.hlsPrebuffering = true;
+        this.hlsRebuffering = true;
+        this.hlsPrebufferStartedAt = Date.now();
+        this.stuckSeconds = 0;
+        this.hlsInternalPause = true;
+        try { v.pause(); } catch { /* ignore */ }
+        this.cb.onVideoError('网络较慢，正在缓冲…');
+        return;
+      }
+      if (ahead >= 2 && this.stuckSeconds >= 10) {
+        // 有 buffer 却 10 秒不动 = 解码/时间戳问题，这才值得重建
+        tsDiag('hls.watchdog.stuckWithBuffer', { ahead: +ahead.toFixed(2), readyState: v.readyState, currentTime: +v.currentTime.toFixed(2), buffered: bufferSnapshot(v) });
+        this.stuckSeconds = 0;
+        this.restartCurrent();
+      }
     }, 1000);
   }
 
@@ -997,7 +1111,12 @@ class LiveEngine {
       if (this.currentMode === 'live') this.scheduleRetry();
       else this.cb.onVideoError(code === 1 ? '用户中止' : code === 2 ? '网络错误' : code === 3 ? '解码错误' : code === 4 ? '源不支持' : `错误(${code ?? '?'})`);
     };
+    const onPause = () => {
+      if (this.hlsInternalPause) { this.hlsInternalPause = false; return; }
+      if (this.currentKind === 'hls') this.hlsUserPaused = true;
+    };
     const onPlaying = () => {
+      this.hlsUserPaused = false;
       tsDiag('video.event.playing');
       if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
       this.cb.onVideoError('');
@@ -1021,7 +1140,7 @@ class LiveEngine {
     const onLoadedMetadata = () => tsDiag('video.event.loadedmetadata', { duration: v.duration, videoWidth: v.videoWidth, videoHeight: v.videoHeight });
     const onCanPlay = () => { this.firstCanPlaySeen = true; tsDiag('video.event.canplay'); };
     const list: Array<[string, EventListener]> = [
-      ['ended', onEnded], ['error', onErr], ['playing', onPlaying], ['play', onPlaying],
+      ['ended', onEnded], ['error', onErr], ['playing', onPlaying], ['play', onPlaying], ['pause', onPause],
       ['waiting', onWaiting], ['stalled', onStalled], ['suspend', onSuspend],
       ['loadedmetadata', onLoadedMetadata], ['canplay', onCanPlay],
     ];
